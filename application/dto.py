@@ -556,6 +556,9 @@ class OperationStatsSummaryDTO:
     netconf_rollbacks: Dict[str, int] = field(default_factory=dict)
     request_bytes_total: int = 0
     response_bytes_total: int = 0
+    overflow_operations: int = 0
+    evicted_targets_total: int = 0
+    target_cardinality_limit: int = 500
     execution_latency: LatencySummaryDTO = field(default_factory=LatencySummaryDTO)
     connect_latency: LatencySummaryDTO = field(default_factory=LatencySummaryDTO)
     wire_rpc_latency: LatencySummaryDTO = field(default_factory=LatencySummaryDTO)
@@ -612,6 +615,8 @@ class StatsSnapshotDTO:
     sessions: SessionStatsSummaryDTO
     schemas: SchemaStatsSummaryDTO
     runtime: RuntimeHealthStatsDTO
+    reset_generation: int = 0
+    scope: str = "global"
 
 
 @dataclass(kw_only=True)

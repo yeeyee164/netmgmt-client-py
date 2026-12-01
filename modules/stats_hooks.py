@@ -20,7 +20,12 @@ class StatsRecorder(Protocol):
     """Lightweight instrumentation protocol injected into managers/, specs/, and core/."""
 
     def record_connect(
-        self, protocol: str, target: str, duration_ms: float, reused: bool = False
+        self,
+        protocol: str,
+        target: str,
+        duration_ms: float,
+        reused: bool = False,
+        owner_id: Optional[str] = None,
     ) -> None: ...
 
     def record_operation_step(
@@ -37,11 +42,16 @@ class StatsRecorder(Protocol):
         path_count: int = 0,
         error_category: Optional[str] = None,
         error_code: Optional[str] = None,
+        owner_id: Optional[str] = None,
     ) -> None: ...
 
-    def record_operation_aborted(self, protocol: str, target: str, op_type: str) -> None: ...
+    def record_operation_aborted(
+        self, protocol: str, target: str, op_type: str, owner_id: Optional[str] = None
+    ) -> None: ...
 
-    def record_netconf_rollback(self, target: str, action: str) -> None: ...
+    def record_netconf_rollback(
+        self, target: str, action: str, owner_id: Optional[str] = None
+    ) -> None: ...
 
     def record_subscription_started(
         self,
@@ -73,24 +83,45 @@ class StatsRecorder(Protocol):
         self, subscription_id: str, protocol: str, target: str, reason: str
     ) -> None: ...
 
-    def record_session_opened(self, protocol: str, target: str) -> None: ...
+    def record_session_opened(
+        self, protocol: str, target: str, owner_id: Optional[str] = None
+    ) -> None: ...
 
-    def record_session_closed(self, protocol: str, target: str, reason: str) -> None: ...
+    def record_session_closed(
+        self, protocol: str, target: str, reason: str, owner_id: Optional[str] = None
+    ) -> None: ...
 
-    def record_session_operation(self, protocol: str, target: str) -> None: ...
+    def record_session_operation(
+        self, protocol: str, target: str, owner_id: Optional[str] = None
+    ) -> None: ...
 
-    def record_session_reconnect(self, protocol: str, target: str) -> None: ...
+    def record_session_reconnect(
+        self, protocol: str, target: str, owner_id: Optional[str] = None
+    ) -> None: ...
 
-    def record_session_idle_eviction(self, protocol: str, target: str) -> None: ...
+    def record_session_idle_eviction(
+        self, protocol: str, target: str, owner_id: Optional[str] = None
+    ) -> None: ...
 
-    def record_datastore_lock_acquired(self, target: str, datastore: str) -> None: ...
+    def record_datastore_lock_acquired(
+        self, target: str, datastore: str, owner_id: Optional[str] = None
+    ) -> None: ...
 
     def record_datastore_lock_released(
-        self, target: str, datastore: str, hold_ms: float, reclaimed: bool = False
+        self,
+        target: str,
+        datastore: str,
+        hold_ms: float,
+        reclaimed: bool = False,
+        owner_id: Optional[str] = None,
     ) -> None: ...
 
     def record_schema_validation(
-        self, protocol: str, passed: bool, duration_ms: float
+        self,
+        protocol: str,
+        passed: bool,
+        duration_ms: float,
+        owner_id: Optional[str] = None,
     ) -> None: ...
 
     def record_schema_cache_access(
@@ -106,17 +137,26 @@ class NoOpStatsRecorder:
     """Zero-overhead default recorder used when statistics collection is disabled."""
 
     def record_connect(
-        self, protocol: str, target: str, duration_ms: float, reused: bool = False
+        self,
+        protocol: str,
+        target: str,
+        duration_ms: float,
+        reused: bool = False,
+        owner_id: Optional[str] = None,
     ) -> None:
         return None
 
     def record_operation_step(self, **kwargs: Any) -> None:
         return None
 
-    def record_operation_aborted(self, protocol: str, target: str, op_type: str) -> None:
+    def record_operation_aborted(
+        self, protocol: str, target: str, op_type: str, owner_id: Optional[str] = None
+    ) -> None:
         return None
 
-    def record_netconf_rollback(self, target: str, action: str) -> None:
+    def record_netconf_rollback(
+        self, target: str, action: str, owner_id: Optional[str] = None
+    ) -> None:
         return None
 
     def record_subscription_started(
@@ -156,31 +196,52 @@ class NoOpStatsRecorder:
     ) -> None:
         return None
 
-    def record_session_opened(self, protocol: str, target: str) -> None:
+    def record_session_opened(
+        self, protocol: str, target: str, owner_id: Optional[str] = None
+    ) -> None:
         return None
 
-    def record_session_closed(self, protocol: str, target: str, reason: str) -> None:
+    def record_session_closed(
+        self, protocol: str, target: str, reason: str, owner_id: Optional[str] = None
+    ) -> None:
         return None
 
-    def record_session_operation(self, protocol: str, target: str) -> None:
+    def record_session_operation(
+        self, protocol: str, target: str, owner_id: Optional[str] = None
+    ) -> None:
         return None
 
-    def record_session_reconnect(self, protocol: str, target: str) -> None:
+    def record_session_reconnect(
+        self, protocol: str, target: str, owner_id: Optional[str] = None
+    ) -> None:
         return None
 
-    def record_session_idle_eviction(self, protocol: str, target: str) -> None:
+    def record_session_idle_eviction(
+        self, protocol: str, target: str, owner_id: Optional[str] = None
+    ) -> None:
         return None
 
-    def record_datastore_lock_acquired(self, target: str, datastore: str) -> None:
+    def record_datastore_lock_acquired(
+        self, target: str, datastore: str, owner_id: Optional[str] = None
+    ) -> None:
         return None
 
     def record_datastore_lock_released(
-        self, target: str, datastore: str, hold_ms: float, reclaimed: bool = False
+        self,
+        target: str,
+        datastore: str,
+        hold_ms: float,
+        reclaimed: bool = False,
+        owner_id: Optional[str] = None,
     ) -> None:
         return None
 
     def record_schema_validation(
-        self, protocol: str, passed: bool, duration_ms: float
+        self,
+        protocol: str,
+        passed: bool,
+        duration_ms: float,
+        owner_id: Optional[str] = None,
     ) -> None:
         return None
 

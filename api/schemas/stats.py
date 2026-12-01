@@ -94,6 +94,9 @@ class OperationStatsSummarySchema(BaseModel):
     execution_latency: LatencySummarySchema = Field(default_factory=LatencySummarySchema)
     connect_latency: LatencySummarySchema = Field(default_factory=LatencySummarySchema)
     wire_rpc_latency: LatencySummarySchema = Field(default_factory=LatencySummarySchema)
+    overflow_operations: int = 0
+    evicted_targets_total: int = 0
+    target_cardinality_limit: int = 500
 
 
 class SessionStatsSummarySchema(BaseModel):
@@ -137,6 +140,8 @@ class StatsSnapshotResponseSchema(BaseModel):
     """Complete runtime statistics snapshot across all five domains."""
 
     generated_at_epoch: float
+    reset_generation: int = 0
+    scope: str = "global"
     operations: OperationStatsSummarySchema
     subscriptions_active: int
     subscriptions: list[SubscriptionStatsResponseSchema] = Field(default_factory=list)

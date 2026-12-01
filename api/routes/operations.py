@@ -17,7 +17,7 @@ from api.adapters import to_execution_request_dto, to_execution_result_schema
 from api.deps import (
     APISettings,
     Principal,
-    call_with_optional_request_id,
+    call_with_optional_kwargs,
     get_api_settings,
     get_current_principal,
     get_device_registry,
@@ -56,10 +56,10 @@ async def execute_operation(
 
     result_dto = await run_sync_with_stats(
         partial(
-            call_with_optional_request_id,
+            call_with_optional_kwargs,
             service.execute_unary,
             request_dto,
-            request_id=request_id,
+            optional_kwargs={"request_id": request_id, "owner_id": principal.owner_id},
         ),
         limiter=limiter,
         stats_collector=stats_collector,
