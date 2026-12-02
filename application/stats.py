@@ -372,11 +372,7 @@ class StatsCollector:
             rec = self._active_subs.pop(subscription_id, None)
             if rec is None:
                 return
-            with rec.lock:
-                rec.active = False
-                rec.disconnect_reason = (reason or "client_stopped").strip().lower()
-                rec.queue_depth_current = 0
-            dto = rec.to_dto(now_mono)
+            dto = rec.mark_ended_and_to_dto(reason=reason, now_mono=now_mono)
             closed_subs = self._epoch.closed_subs
             closed_subs[subscription_id] = dto
             closed_subs.move_to_end(subscription_id)
@@ -933,10 +929,11 @@ class StatsCollector:
         )
 
         if is_global:
-            denom = sum(schema_fields["cache_hits"].values()) + sum(
+            hits_count = sum(schema_fields["cache_hits"].values())
+            denom = hits_count + sum(
                 schema_fields["cache_misses"].values()
             )
-            hit_ratio = (sum(schema_fields["cache_hits"].values()) / denom) if denom > 0 else 0.0
+            hit_ratio = (hits_count / denom) if denom > 0 else 0.0
             if live_profiles is not None:
                 schema_fields["profiles_loaded"] = int(live_profiles)
         else:

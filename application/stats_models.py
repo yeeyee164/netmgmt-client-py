@@ -286,28 +286,38 @@ class _SubscriptionRecord:
             self.rate_counter.reset()
             self.queue_depth_peak = self.queue_depth_current
 
+    def _to_dto_unsafe(self, now_mono: float) -> SubscriptionStatsDTO:
+        uptime = max(0.0, now_mono - self.start_mono)
+        return SubscriptionStatsDTO(
+            subscription_id=self.subscription_id,
+            protocol=self.protocol,
+            delivery_mode=self.delivery_mode,
+            target=self.target,
+            owner_id=self.owner_id,
+            active=self.active,
+            uptime_seconds=uptime,
+            events_by_kind=dict(self.events_by_kind),
+            events_total=self.events_total,
+            event_rate_eps=self.rate_counter.rate_eps(self.start_mono),
+            time_to_first_event_ms=self.time_to_first_event_ms,
+            time_to_sync_ms=self.time_to_sync_ms,
+            queue_depth_current=self.queue_depth_current,
+            queue_depth_peak=self.queue_depth_peak,
+            events_dropped=dict(self.events_dropped),
+            poll_triggers_total=self.poll_triggers_total,
+            disconnect_reason=self.disconnect_reason,
+        )
+
     def to_dto(self, now_mono: float) -> SubscriptionStatsDTO:
         with self.lock:
-            uptime = max(0.0, now_mono - self.start_mono)
-            return SubscriptionStatsDTO(
-                subscription_id=self.subscription_id,
-                protocol=self.protocol,
-                delivery_mode=self.delivery_mode,
-                target=self.target,
-                owner_id=self.owner_id,
-                active=self.active,
-                uptime_seconds=uptime,
-                events_by_kind=dict(self.events_by_kind),
-                events_total=self.events_total,
-                event_rate_eps=self.rate_counter.rate_eps(self.start_mono),
-                time_to_first_event_ms=self.time_to_first_event_ms,
-                time_to_sync_ms=self.time_to_sync_ms,
-                queue_depth_current=self.queue_depth_current,
-                queue_depth_peak=self.queue_depth_peak,
-                events_dropped=dict(self.events_dropped),
-                poll_triggers_total=self.poll_triggers_total,
-                disconnect_reason=self.disconnect_reason,
-            )
+            return self._to_dto_unsafe(now_mono)
+
+    def mark_ended_and_to_dto(self, reason: str, now_mono: float) -> SubscriptionStatsDTO:
+        with self.lock:
+            self.active = False
+            self.disconnect_reason = (reason or "client_stopped").strip().lower()
+            self.queue_depth_current = 0
+            return self._to_dto_unsafe(now_mono)
 
 
 class _MetricsEpoch:
