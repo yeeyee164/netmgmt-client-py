@@ -170,6 +170,7 @@ class DeviceOperationService:
         target: str,
         *,
         request_id: Optional[str] = None,
+        owner_id: Optional[str] = None,
         connection_reused: bool = False,
     ) -> ExecutionStatsScope:
         parent = (
@@ -182,6 +183,7 @@ class DeviceOperationService:
             protocol=protocol,
             target=target,
             request_id=request_id,
+            owner_id=owner_id,
             connection_reused=connection_reused,
         )
 
@@ -240,6 +242,7 @@ class DeviceOperationService:
         request: ExecutionRequestDTO,
         *,
         request_id: Optional[str] = None,
+        owner_id: Optional[str] = None,
     ) -> ExecutionResultDTO:
         """
         Executes a unary request pipeline.
@@ -250,7 +253,9 @@ class DeviceOperationService:
         """
         # If request requested repetition, delegate to execute_batch and aggregate results
         if getattr(request, "times", 1) > 1:
-            batch_results = self.execute_batch([request], request_id=request_id)
+            batch_results = self.execute_batch(
+                [request], request_id=request_id, owner_id=owner_id
+            )
             if batch_results:
                 combined_steps: List[StepResultDTO] = []
                 all_success = True
@@ -290,7 +295,13 @@ class DeviceOperationService:
             endpoint = self._registry.resolve_endpoint(request)
             target_str = endpoint.target
             proto_str = endpoint.protocol
-            scope = self._new_scope(proto_str, target_str, request_id=request_id, connection_reused=False)
+            scope = self._new_scope(
+                proto_str,
+                target_str,
+                request_id=request_id,
+                owner_id=owner_id,
+                connection_reused=False,
+            )
 
             # Pre-flight schema validation only mode
             if request.validate_only:
@@ -318,14 +329,18 @@ class DeviceOperationService:
             logger.error(f"[DeviceOperationService {target_str}] Application error ({err_code}): {app_err}")
             err_res = self._build_error_result(target_str, proto_str, str(app_err), err_code, start_time)
             if scope is None:
-                scope = self._new_scope(proto_str, target_str, request_id=request_id)
+                scope = self._new_scope(
+                    proto_str, target_str, request_id=request_id, owner_id=owner_id
+                )
             err_res.stats = scope.finalize(total_duration_ms=err_res.execution_time_ms)
             return err_res
         except Exception as exc:
             logger.error(f"[DeviceOperationService {target_str}] Unexpected error: {exc}", exc_info=True)
             err_res = self._build_error_result(target_str, proto_str, str(exc), "EXECUTION_ERROR", start_time)
             if scope is None:
-                scope = self._new_scope(proto_str, target_str, request_id=request_id)
+                scope = self._new_scope(
+                    proto_str, target_str, request_id=request_id, owner_id=owner_id
+                )
             err_res.stats = scope.finalize(total_duration_ms=err_res.execution_time_ms)
             return err_res
 
@@ -454,6 +469,7 @@ class DeviceOperationService:
                 lease.protocol,
                 lease.endpoint.target,
                 request_id=request_id,
+                owner_id=owner_id,
                 connection_reused=True,
             )
 
@@ -509,6 +525,7 @@ class DeviceOperationService:
                     self._stats_recorder.record_session_operation,
                     lease.protocol,
                     lease.endpoint.target,
+                    owner_id=owner_id,
                 )
 
             result_dto.stats = scope.finalize(total_duration_ms=elapsed_ms)
@@ -520,6 +537,7 @@ class DeviceOperationService:
         max_workers: Optional[int] = None,
         *,
         request_id: Optional[str] = None,
+        owner_id: Optional[str] = None,
     ) -> List[ExecutionResultDTO]:
         """
         Executes multiple ExecutionRequestDTOs concurrently using a ThreadPoolExecutor.
@@ -540,7 +558,9 @@ class DeviceOperationService:
         results: List[Optional[ExecutionResultDTO]] = [None] * len(expanded_requests)
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers_count) as executor:
             future_to_idx = {
-                executor.submit(self.execute_unary, req, request_id=request_id): idx
+                executor.submit(
+                    self.execute_unary, req, request_id=request_id, owner_id=owner_id
+                ): idx
                 for idx, req in enumerate(expanded_requests)
             }
             for future in concurrent.futures.as_completed(future_to_idx):

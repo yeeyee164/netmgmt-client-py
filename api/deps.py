@@ -289,6 +289,28 @@ def get_request_id(request: Request) -> str:
     return str(uuid.uuid4())
 
 
+def call_with_optional_kwargs(
+    fn: Any,
+    *args: Any,
+    optional_kwargs: Optional[dict[str, Any]] = None,
+    **kwargs: Any,
+) -> Any:
+    """Invokes fn, forwarding entries from optional_kwargs only when accepted by fn."""
+    if optional_kwargs:
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            for key, value in optional_kwargs.items():
+                if value is not None and (accepts_var_kw or key in params):
+                    kwargs[key] = value
+        except (TypeError, ValueError):
+            pass
+    return fn(*args, **kwargs)
+
+
 def call_with_optional_request_id(
     fn: Any,
     *args: Any,
@@ -296,17 +318,12 @@ def call_with_optional_request_id(
     **kwargs: Any,
 ) -> Any:
     """Invokes fn, passing request_id only if fn accepts it."""
-    if request_id is not None:
-        try:
-            sig = inspect.signature(fn)
-            params = sig.parameters
-            if "request_id" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
-                kwargs["request_id"] = request_id
-        except (TypeError, ValueError):
-            pass
-    return fn(*args, **kwargs)
+    return call_with_optional_kwargs(
+        fn,
+        *args,
+        optional_kwargs={"request_id": request_id},
+        **kwargs,
+    )
 
 
 async def run_sync_with_stats(

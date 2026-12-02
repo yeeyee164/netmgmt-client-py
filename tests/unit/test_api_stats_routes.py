@@ -37,7 +37,20 @@ class TestAPIStatsEndpoints:
         collector = StatsCollector()
         app.dependency_overrides[get_stats_service] = lambda: StatsService(collector)
         collector.record_operation_step(
-            protocol="gnmi", target="10.0.0.1:57400", op_type="get", success=True, duration_ms=5.0
+            protocol="gnmi",
+            target="10.0.0.1:57400",
+            op_type="get",
+            success=True,
+            duration_ms=5.0,
+            owner_id="alice",
+        )
+        collector.record_operation_step(
+            protocol="gnmi",
+            target="10.0.0.2:57400",
+            op_type="get",
+            success=True,
+            duration_ms=6.0,
+            owner_id="bob",
         )
         collector.record_subscription_started(
             "sub-alice", "gnmi", "periodic", "10.0.0.1:57400", owner_id="alice"
@@ -49,11 +62,12 @@ class TestAPIStatsEndpoints:
         with TestClient(app) as client:
             assert client.get("/api/v1/stats").status_code == 401
 
-            # Non-admin sees only own subscriptions
+            # Non-admin sees only own operations and subscriptions
             r_alice = client.get("/api/v1/stats", headers=ALICE_HEADERS)
             assert r_alice.status_code == 200
             body_alice = r_alice.json()
             assert body_alice["operations"]["total"] == 1
+            assert body_alice["operations"]["by_target"] == {"10.0.0.1:57400": 1}
             assert [s["subscription_id"] for s in body_alice["subscriptions"]] == ["sub-alice"]
 
             # Cross-tenant subscription stats denied

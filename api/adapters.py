@@ -342,6 +342,8 @@ def to_subscription_stats_schema(
 def to_stats_snapshot_response(dto: StatsSnapshotDTO) -> StatsSnapshotResponseSchema:
     return StatsSnapshotResponseSchema(
         generated_at_epoch=dto.generated_at_epoch,
+        reset_generation=dto.reset_generation,
+        scope=dto.scope,
         operations=OperationStatsSummarySchema(
             total=dto.operations.total,
             succeeded=dto.operations.succeeded,
@@ -357,6 +359,9 @@ def to_stats_snapshot_response(dto: StatsSnapshotDTO) -> StatsSnapshotResponseSc
             execution_latency=to_latency_summary_schema(dto.operations.execution_latency),
             connect_latency=to_latency_summary_schema(dto.operations.connect_latency),
             wire_rpc_latency=to_latency_summary_schema(dto.operations.wire_rpc_latency),
+            overflow_operations=dto.operations.overflow_operations,
+            evicted_targets_total=dto.operations.evicted_targets_total,
+            target_cardinality_limit=dto.operations.target_cardinality_limit,
         ),
         subscriptions_active=dto.subscriptions_active,
         subscriptions=[to_subscription_stats_schema(s) for s in dto.subscriptions],
