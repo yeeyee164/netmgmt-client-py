@@ -18,7 +18,7 @@ from api.deps import (
     get_stats_service,
     require_admin_principal,
 )
-from api.exceptions import APIAuthenticationError
+from api.exceptions import APIAuthenticationError, APIAuthorizationError
 from api.schemas.stats import (
     StatsResetResponseSchema,
     StatsSnapshotResponseSchema,
@@ -32,16 +32,23 @@ router = APIRouter(prefix="/api/v1/stats", tags=["Statistics"])
 async def get_runtime_stats(
     protocol: Optional[str] = Query(default=None, pattern="^(gnmi|netconf)$"),
     target: Optional[str] = Query(default=None, min_length=1, max_length=256),
+    scope: Optional[str] = Query(default=None, pattern="^(tenant|global)$"),
     principal: Principal = Depends(get_current_principal),
     stats_service: StatsService = Depends(get_stats_service),
 ) -> StatsSnapshotResponseSchema:
     """Returns a runtime statistics snapshot across all five observability domains."""
     is_admin = "admin" in principal.scopes
+    if scope == "global" and not is_admin:
+        raise APIAuthorizationError(
+            f"Principal '{principal.owner_id}' lacks required 'admin' scope for global statistics."
+        )
+    effective_scope = scope if scope is not None else ("global" if is_admin else "tenant")
     snapshot = stats_service.get_snapshot(
         protocol=protocol,
         target=target,
         owner_id=principal.owner_id,
-        include_all_subscriptions=is_admin,
+        include_all_subscriptions=(effective_scope == "global"),
+        scope=effective_scope,
     )
     return to_stats_snapshot_response(snapshot)
 
@@ -99,13 +106,21 @@ async def stream_runtime_stats_websocket(websocket: WebSocket) -> None:
         return
 
     is_admin = "admin" in principal.scopes
+    scope_param = websocket.query_params.get("scope") or None
+    if scope_param is not None and scope_param not in ("tenant", "global"):
+        await websocket.close(code=1008)
+        return
+    if scope_param == "global" and not is_admin:
+        await websocket.close(code=1008)
+        return
+    effective_scope = scope_param if scope_param is not None else ("global" if is_admin else "tenant")
     interval_ms = _parse_interval_ms(websocket.query_params.get("interval_ms"))
     protocol = websocket.query_params.get("protocol") or None
     target = websocket.query_params.get("target") or None
 
     await websocket.accept()
     if stats_collector is not None:
-        stats_collector.websocket_connected("stats")
+        stats_collector.websocket_connected("stats", owner_id=principal.owner_id)
 
     async def _watch_client_disconnect(task_group: anyio.abc.TaskGroup) -> None:
         try:
@@ -125,7 +140,8 @@ async def stream_runtime_stats_websocket(websocket: WebSocket) -> None:
                     protocol=protocol,
                     target=target,
                     owner_id=principal.owner_id,
-                    include_all_subscriptions=is_admin,
+                    include_all_subscriptions=(effective_scope == "global"),
+                    scope=effective_scope,
                 )
                 await websocket.send_json(
                     to_stats_snapshot_response(snapshot).model_dump()
@@ -142,4 +158,4 @@ async def stream_runtime_stats_websocket(websocket: WebSocket) -> None:
             tg.start_soon(_push_stats_snapshots, tg)
     finally:
         if stats_collector is not None:
-            stats_collector.websocket_disconnected("stats")
+            stats_collector.websocket_disconnected("stats", owner_id=principal.owner_id)

@@ -106,7 +106,12 @@ class SessionLease:
             if ds not in self.locked_datastores:
                 self.locked_datastores.add(ds)
                 self.lock_acquired_at[ds] = time.perf_counter()
-                safe_record(self.stats_recorder.record_datastore_lock_acquired, self.endpoint.target, ds)
+                safe_record(
+                    self.stats_recorder.record_datastore_lock_acquired,
+                    self.endpoint.target,
+                    ds,
+                    owner_id=self.owner_id,
+                )
         elif norm_op == "unlock":
             ds = step.datastore if step.datastore != "all" else "candidate"
             if ds in self.locked_datastores:
@@ -119,6 +124,7 @@ class SessionLease:
                     ds,
                     hold_ms,
                     reclaimed=False,
+                    owner_id=self.owner_id,
                 )
         elif norm_op in ("set", "edit_config", "edit"):
             target_ds = (
@@ -209,7 +215,13 @@ class DeviceSessionManager:
                 "sessions_active", self._live_sessions_by_protocol
             )
             self._stats_recorder.register_gauge_provider(
+                "sessions_active_by_owner", self._live_sessions_by_owner
+            )
+            self._stats_recorder.register_gauge_provider(
                 "datastore_locks_active", self._live_locks_count
+            )
+            self._stats_recorder.register_gauge_provider(
+                "datastore_locks_active_by_owner", self._live_locks_by_owner
             )
 
     def _live_sessions_by_protocol(self) -> Dict[str, int]:
@@ -220,6 +232,15 @@ class DeviceSessionManager:
                     counts[rec.protocol] = counts.get(rec.protocol, 0) + 1
             return counts
 
+    def _live_sessions_by_owner(self) -> Dict[str, Dict[str, int]]:
+        with self._lock:
+            counts: Dict[str, Dict[str, int]] = {}
+            for rec in self._sessions.values():
+                if rec.state not in (LogicalSessionState.CLOSING, LogicalSessionState.CLOSED):
+                    per_owner = counts.setdefault(rec.owner_id, {})
+                    per_owner[rec.protocol] = per_owner.get(rec.protocol, 0) + 1
+            return counts
+
     def _live_locks_count(self) -> int:
         with self._lock:
             return sum(
@@ -227,6 +248,16 @@ class DeviceSessionManager:
                 for rec in self._sessions.values()
                 if rec.state not in (LogicalSessionState.CLOSING, LogicalSessionState.CLOSED)
             )
+
+    def _live_locks_by_owner(self) -> Dict[str, int]:
+        with self._lock:
+            counts: Dict[str, int] = {}
+            for rec in self._sessions.values():
+                if rec.state not in (LogicalSessionState.CLOSING, LogicalSessionState.CLOSED):
+                    counts[rec.owner_id] = counts.get(rec.owner_id, 0) + len(
+                        rec.locked_datastores
+                    )
+            return counts
 
     def create_session(
         self,
@@ -302,6 +333,7 @@ class DeviceSessionManager:
             self._stats_recorder.record_session_opened,
             record.protocol,
             record.endpoint.target,
+            owner_id=record.owner_id,
         )
         return record.to_dto()
 
@@ -378,6 +410,7 @@ class DeviceSessionManager:
                 self._stats_recorder.record_session_idle_eviction,
                 expired_record.protocol,
                 expired_record.endpoint.target,
+                owner_id=expired_record.owner_id,
             )
             self._cleanup_record(expired_record, reason="idle_expiry")
             raise SessionNotFoundError(f"Logical session '{session_id}' has expired.")
@@ -474,6 +507,7 @@ class DeviceSessionManager:
                 self._stats_recorder.record_session_idle_eviction,
                 record.protocol,
                 record.endpoint.target,
+                owner_id=record.owner_id,
             )
             self._cleanup_record(record, reason="idle_expiry")
             closed_ids.append(record.session_id)
@@ -531,11 +565,13 @@ class DeviceSessionManager:
                             ds,
                             hold_ms,
                             reclaimed=True,
+                            owner_id=record.owner_id,
                         )
                         safe_record(
                             self._stats_recorder.record_netconf_rollback,
                             record.endpoint.target,
                             "forced_unlock",
+                            owner_id=record.owner_id,
                         )
                     record.locked_datastores.clear()
             finally:
@@ -554,4 +590,5 @@ class DeviceSessionManager:
                     record.protocol,
                     record.endpoint.target,
                     reason,
+                    owner_id=record.owner_id,
                 )

@@ -196,7 +196,7 @@ async def stream_subscription_websocket(
 
     await websocket.accept()
     if stats_collector is not None:
-        stats_collector.websocket_connected("subscriptions")
+        stats_collector.websocket_connected("subscriptions", owner_id=principal.owner_id)
 
     async def _watch_client_disconnect(task_group: anyio.abc.TaskGroup) -> None:
         try:
@@ -270,5 +270,7 @@ async def stream_subscription_websocket(
             tg.start_soon(_forward_subscription_events, tg)
     finally:
         if stats_collector is not None:
-            stats_collector.websocket_disconnected("subscriptions")
+            stats_collector.websocket_disconnected(
+                "subscriptions", owner_id=principal.owner_id
+            )
         subscription_service.close_consumer(consumer_id)

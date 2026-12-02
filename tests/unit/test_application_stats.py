@@ -166,14 +166,20 @@ class TestStatsCollectorAndScopes:
         all_snap = svc.get_snapshot()
         assert all_snap.operations.total == 3
         assert "_overflow" in all_snap.operations.by_target
+        assert all_snap.operations.evicted_targets_total == 1
+        assert all_snap.operations.overflow_operations == 1
 
         gnmi_snap = svc.get_snapshot(protocol="gnmi")
         assert gnmi_snap.operations.total == 2
         assert gnmi_snap.operations.by_protocol == {"gnmi": 2}
 
-        t1_snap = svc.get_snapshot(protocol="gnmi", target="10.0.0.1:57400")
-        assert t1_snap.operations.total == 1
-        assert t1_snap.operations.by_target == {"10.0.0.1:57400": 1}
+        t3_snap = svc.get_snapshot(protocol="gnmi", target="10.0.0.3:57400")
+        assert t3_snap.operations.total == 1
+        assert t3_snap.operations.by_target == {"10.0.0.3:57400": 1}
+
+        overflow_snap = svc.get_snapshot(protocol="gnmi", target="_overflow")
+        assert overflow_snap.operations.total == 1
+        assert overflow_snap.operations.by_target == {"_overflow": 1}
 
     def test_reset_preserves_live_gauges_and_clears_counters(self):
         collector = StatsCollector()

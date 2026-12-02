@@ -3,6 +3,8 @@
 FastAPI routes for YANG schema catalog queries and offline pre-flight validation.
 """
 
+from functools import partial
+
 import anyio
 from fastapi import APIRouter, Depends
 
@@ -11,6 +13,7 @@ from api.adapters import to_execution_request_dto, to_schema_module_schema
 from api.deps import (
     APISettings,
     Principal,
+    call_with_optional_kwargs,
     get_api_settings,
     get_current_principal,
     get_rpc_limiter,
@@ -88,8 +91,12 @@ async def validate_request_schema(
     _ = principal
     request_dto = to_execution_request_dto(payload, settings=settings)
     errors = await anyio.to_thread.run_sync(
-        schema_service.validate_request_schema,
-        request_dto,
+        partial(
+            call_with_optional_kwargs,
+            schema_service.validate_request_schema,
+            request_dto,
+            optional_kwargs={"owner_id": principal.owner_id},
+        ),
         limiter=limiter,
     )
     return SchemaValidateResponseSchema(valid=len(errors) == 0, errors=errors)
