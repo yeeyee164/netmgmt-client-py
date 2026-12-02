@@ -15,6 +15,7 @@ from api.deps import APISettings
 from api.main import create_app
 from application.devices import DeviceRegistryService
 from application.dto import AdhocEndpointDTO, ExecutionRequestDTO, OperationStepDTO
+from application.exceptions import PermissionDeniedError
 from application.operations import DeviceOperationService
 from application.sessions import DeviceSessionManager
 from application.stats import StatsCollector, StatsService
@@ -246,6 +247,46 @@ class TestCardinalityAndOverflowLRU:
         assert snap2.operations.by_target.get("10.0.0.1:57400") == 1
         assert snap2.operations.wire_rpc_latency.count == 6
 
+    def test_lru_eviction_promotes_recently_accessed_target_over_fifo(self):
+        collector = StatsCollector(max_targets=3)
+        for tgt in ("10.0.0.1:57400", "10.0.0.2:57400", "10.0.0.3:57400"):
+            collector.record_operation_step(
+                protocol="gnmi",
+                target=tgt,
+                op_type="get",
+                success=True,
+                duration_ms=2.0,
+            )
+
+        # Touch oldest target 10.0.0.1 -> promotes it to MRU so 10.0.0.2 is now LRU
+        collector.record_operation_step(
+            protocol="gnmi",
+            target="10.0.0.1:57400",
+            op_type="get",
+            success=True,
+            duration_ms=3.0,
+        )
+
+        # Insert 4th target -> must evict LRU (10.0.0.2), NOT promoted 10.0.0.1
+        collector.record_operation_step(
+            protocol="gnmi",
+            target="10.0.0.4:57400",
+            op_type="get",
+            success=True,
+            duration_ms=4.0,
+        )
+
+        snap = StatsService(collector).get_snapshot()
+        assert snap.operations.total == 5
+        assert snap.operations.evicted_targets_total == 1
+        assert snap.operations.overflow_operations == 1
+        assert snap.operations.by_target == {
+            "10.0.0.1:57400": 2,
+            "10.0.0.3:57400": 1,
+            "10.0.0.4:57400": 1,
+            "_overflow": 1,
+        }
+
 
 class TestAtomicResetConsistency:
     def test_snapshot_never_observes_partial_reset_across_domains(self):
@@ -425,3 +466,93 @@ class TestAtomicResetConsistency:
         final_snap = svc.get_snapshot()
         assert final_snap.reset_generation == gen_after_reset
         assert final_snap.operations.total == 1
+
+
+class TestCodeReviewRegressions:
+    def test_non_admin_denied_unowned_subscription_stats_and_whitespace_owner_normalized(self):
+        app = _make_multi_tenant_app()
+        collector: StatsCollector = app.state.stats_collector
+        collector.record_subscription_started(
+            "sub-system", "gnmi", "periodic", "10.0.0.1:57400", owner_id=None
+        )
+        collector.record_subscription_started(
+            "sub-alice-ws", "gnmi", "periodic", "10.0.0.2:57400", owner_id="  alice  "
+        )
+
+        svc = StatsService(collector)
+        with pytest.raises(PermissionDeniedError):
+            svc.get_subscription_stats("sub-system", owner_id="alice", is_admin=False)
+
+        assert svc.get_subscription_stats("sub-alice-ws", owner_id="alice", is_admin=False).owner_id == "alice"
+        assert svc.get_subscription_stats("sub-system", owner_id="admin-user", is_admin=True).subscription_id == "sub-system"
+
+        with TestClient(app) as client:
+            assert (
+                client.get("/api/v1/stats/subscriptions/sub-system", headers=ALICE_HEADERS).status_code
+                == 403
+            )
+            assert (
+                client.get("/api/v1/stats/subscriptions/sub-alice-ws", headers=ALICE_HEADERS).status_code
+                == 200
+            )
+            assert (
+                client.get("/api/v1/stats/subscriptions/sub-system", headers=ADMIN_HEADERS).status_code
+                == 200
+            )
+
+    def test_live_sessions_by_owner_pruned_after_close_and_lock_release(self):
+        collector = StatsCollector()
+        collector.record_session_opened("netconf", "10.0.0.1:830", owner_id="ephemeral-tenant")
+        collector.record_datastore_lock_acquired("10.0.0.1:830", "candidate", owner_id="ephemeral-tenant")
+        assert "ephemeral-tenant" in collector._live_sessions_by_owner
+
+        # Closing session while lock still active retains entry until lock releases
+        collector.record_session_closed(
+            "netconf", "10.0.0.1:830", "explicit_close", owner_id="ephemeral-tenant"
+        )
+        assert "ephemeral-tenant" in collector._live_sessions_by_owner
+
+        collector.record_datastore_lock_released(
+            "10.0.0.1:830", "candidate", 5.0, owner_id="ephemeral-tenant"
+        )
+        assert "ephemeral-tenant" not in collector._live_sessions_by_owner
+
+        snap = StatsService(collector).get_snapshot(owner_id="ephemeral-tenant", scope="tenant")
+        assert snap.sessions.active == 0
+        assert snap.sessions.datastore_locks_active == 0
+        assert snap.sessions.created_total == 1
+
+    def test_post_schemas_validate_attributes_stats_to_caller_owner(self):
+        app = _make_multi_tenant_app()
+        schema_svc = app.state.schema_service
+
+        def _fake_validate_path(*, path, profile_id="default", stats_recorder=None):
+            if stats_recorder is not None:
+                stats_recorder.record_schema_validation("gnmi", True, 1.25)
+
+        with TestClient(app) as client:
+            with patch.object(
+                schema_svc._schema_manager, "get_or_create_context", return_value=MagicMock()
+            ), patch.object(
+                schema_svc._schema_manager, "validate_path", side_effect=_fake_validate_path
+            ):
+                resp = client.post(
+                    "/api/v1/schemas/validate",
+                    headers=ALICE_HEADERS,
+                    json={
+                        "adhoc_endpoint": {
+                            "target": "10.1.1.1:57400",
+                            "protocol": "gnmi",
+                            "insecure": True,
+                        },
+                        "operations": [{"op_type": "get", "paths": ["/interfaces"]}],
+                    },
+                )
+                assert resp.status_code == 200
+                assert resp.json()["valid"] is True
+
+            alice_stats = client.get("/api/v1/stats", headers=ALICE_HEADERS).json()
+            bob_stats = client.get("/api/v1/stats", headers=BOB_HEADERS).json()
+            assert alice_stats["schemas"]["validations_passed"] == 1
+            assert alice_stats["operations"]["total"] == 0
+            assert bob_stats["schemas"]["validations_passed"] == 0

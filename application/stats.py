@@ -2,7 +2,7 @@
 """
 Application Statistics Collector, Scoped Execution Tracker & Query Service.
 
-Provides thread-safe partitioned metric collection (`StatsCollector`), lock-free
+Provides thread-safe metric collection (`StatsCollector`), lock-free
 per-execution scoped recording (`ExecutionStatsScope`), and read/filter/reset
 access (`StatsService`) across all five observability domains.
 """
@@ -590,12 +590,17 @@ class StatsCollector:
     ) -> None:
         try:
             now_mono = self._clock()
+            cleaned_owner = (
+                owner_id.strip()
+                if isinstance(owner_id, str) and owner_id.strip()
+                else None
+            )
             rec = _SubscriptionRecord(
                 subscription_id=subscription_id,
                 protocol=(protocol or "unknown").strip().lower(),
                 delivery_mode=(delivery_mode or "periodic").strip().lower(),
                 target=(target or "unknown").strip() or "unknown",
-                owner_id=owner_id,
+                owner_id=cleaned_owner,
                 start_mono=now_mono,
                 rate_window_seconds=self._rate_window_seconds,
                 clock=self._clock,
@@ -712,6 +717,11 @@ class StatsCollector:
             self._live_sessions_by_owner[owner_key] = entry
         return entry
 
+    def _prune_session_live_locked(self, owner_key: str) -> None:
+        entry = self._live_sessions_by_owner.get(owner_key)
+        if entry is not None and not entry.active_by_protocol and entry.locks_active == 0:
+            self._live_sessions_by_owner.pop(owner_key, None)
+
     def _get_session_counters_locked(self, owner_id: Optional[str]) -> _SessionOwnerCounters:
         owner_key = _normalize_owner(owner_id)
         counters_map = self._epoch.session_counters_by_owner
@@ -744,10 +754,16 @@ class StatsCollector:
         try:
             proto = (protocol or "unknown").strip().lower()
             rsn = (reason or "explicit_close").strip().lower()
+            owner_key = _normalize_owner(owner_id)
             with self._lock:
-                live = self._get_session_live_locked(owner_id)
-                cur = live.active_by_protocol.get(proto, 0)
-                live.active_by_protocol[proto] = max(0, cur - 1)
+                live = self._live_sessions_by_owner.get(owner_key)
+                if live is not None:
+                    cur = live.active_by_protocol.get(proto, 0)
+                    if cur <= 1:
+                        live.active_by_protocol.pop(proto, None)
+                    else:
+                        live.active_by_protocol[proto] = cur - 1
+                    self._prune_session_live_locked(owner_key)
                 counters = self._get_session_counters_locked(owner_id)
                 counters.closed_by_reason[rsn] = counters.closed_by_reason.get(rsn, 0) + 1
         except Exception as exc:
@@ -802,9 +818,12 @@ class StatsCollector:
         owner_id: Optional[str] = None,
     ) -> None:
         try:
+            owner_key = _normalize_owner(owner_id)
             with self._lock:
-                live = self._get_session_live_locked(owner_id)
-                live.locks_active = max(0, live.locks_active - 1)
+                live = self._live_sessions_by_owner.get(owner_key)
+                if live is not None:
+                    live.locks_active = max(0, live.locks_active - 1)
+                    self._prune_session_live_locked(owner_key)
                 counters = self._get_session_counters_locked(owner_id)
                 counters.lock_hold_ms.observe(hold_ms)
                 if reclaimed:
@@ -1284,7 +1303,11 @@ class StatsCollector:
             raise SubscriptionNotFoundError(
                 f"Subscription statistics for '{subscription_id}' not found."
             )
-        if not is_admin and owner_id is not None and dto.owner_id is not None and dto.owner_id != owner_id:
+        if (
+            not is_admin
+            and owner_id is not None
+            and _normalize_owner(dto.owner_id) != _normalize_owner(owner_id)
+        ):
             raise PermissionDeniedError(
                 f"Caller '{owner_id}' is not authorized to view stats for subscription '{subscription_id}'."
             )

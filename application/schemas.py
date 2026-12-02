@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 from core.schema_manager import SchemaManager
 from core.schema_db import SchemaDB
 from application.dto import ExecutionRequestDTO
+from application.stats import ExecutionStatsScope, StatsCollector
 from modules.stats_hooks import NOOP_STATS_RECORDER, StatsRecorder
 
 
@@ -58,6 +59,7 @@ class SchemaCatalogService:
         request: ExecutionRequestDTO,
         *,
         stats_recorder: Optional[StatsRecorder] = None,
+        owner_id: Optional[str] = None,
     ) -> List[str]:
         """
         Validates operations in an ExecutionRequestDTO against compiled YANG schema nodes.
@@ -69,16 +71,27 @@ class SchemaCatalogService:
             request: `ExecutionRequestDTO` containing operation steps, schema directories,
                 and optional schema profile identifier.
             stats_recorder: Optional per-call StatsRecorder (e.g. ExecutionStatsScope).
+            owner_id: Optional authenticated caller identifier for tenant-scoped metrics.
 
         Returns:
             List of string validation error diagnostics (empty list if all steps are valid).
         """
         profile_id = request.schema_profile_id or "default"
         search_dirs = [Path(p) for p in request.schema_dirs]
-        rec = stats_recorder or self._stats_recorder
         proto_str = request.protocol or (
             request.adhoc_endpoint.protocol if request.adhoc_endpoint else "unknown"
         )
+        if stats_recorder is not None:
+            rec = stats_recorder
+        elif owner_id is not None and isinstance(self._stats_recorder, StatsCollector):
+            rec = ExecutionStatsScope(
+                parent=self._stats_recorder,
+                protocol=proto_str,
+                target="schema-validate",
+                owner_id=owner_id,
+            )
+        else:
+            rec = self._stats_recorder
 
         errors: List[str] = []
         try:
