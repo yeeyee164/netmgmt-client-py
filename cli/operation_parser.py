@@ -3,8 +3,9 @@
 YAML Operation Item Parser.
 Translates individual YAML `operations:` entries into typed `OperationConfig` instances.
 """
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
+from application.dto import VALID_GNMI_ENCODINGS
 from config.model import Protocol
 from config.operations import (
     CapabilitiesOperation,
@@ -22,7 +23,12 @@ from config.operations import (
 from config.protocol_options import GNMIOptions, NetconfOptions
 from config.selectors import FilterSelector, PathSelector
 from cli.models import FileConfigError
-from cli.normalizers import extract_filter_expression
+from cli.normalizers import (
+    _normalize_delete_entries,
+    build_subscribe_operation,
+    extract_filter_expression,
+    parse_typed_mutation,
+)
 from util.utils import read_payload
 
 
@@ -31,6 +37,8 @@ def parse_operation_item(
     protocol: Protocol = Protocol.NETCONF,
     step_index: Optional[int] = None,
     default_op_id: Optional[str] = None,
+    subscriptions_catalog: Optional[Dict[str, Any]] = None,
+    device: str = "default",
 ) -> OperationConfig:
     """
     Parses a single operation entry from YAML into a typed OperationConfig.
@@ -40,6 +48,8 @@ def parse_operation_item(
         protocol: currently supported protocol defined at `config/model.py`
         step_index: 1-based index of operation within sequential operations list
         default_op_id: optional fallback operation identifier
+        subscriptions_catalog: optional top-level `subscriptions:` dict for `ref:` lookups
+        device: default NETCONF vendor driver name
 
     Raises:
         FileConfigError: if given operation in `operations` is unsupported or invalid.
@@ -63,7 +73,14 @@ def parse_operation_item(
     elif len(cleaned_item) == 1:
         op_name = list(cleaned_item.keys())[0]
         params_val = cleaned_item[op_name]
-        op_params = params_val if isinstance(params_val, dict) else {}
+        if params_val is None:
+            op_params = {}
+        elif isinstance(params_val, dict):
+            op_params = params_val
+        else:
+            raise FileConfigError(
+                f"Operation '{op_name}' parameters must be a mapping or empty, got {type(params_val).__name__}: {params_val!r}"
+            )
     else:
         raise FileConfigError(
             f"Invalid operation structure: {op_item}. "
@@ -84,6 +101,8 @@ def parse_operation_item(
             final_op_id = default_op_id
         else:
             final_op_id = f"{proto_str}-{op_norm}"
+
+    eff_device = str(op_params.get("device", device) or device)
 
     if op_norm in ("capability", "capabilities"):
         return CapabilitiesOperation(op_id=final_op_id)
@@ -117,7 +136,7 @@ def parse_operation_item(
         else:
             selector = PathSelector(paths=())
 
-        nc_opts = NetconfOptions(source=source)
+        nc_opts = NetconfOptions(source=source, device=eff_device)
         return GetConfigOperation(
             selector=selector,
             read_scope="config",
@@ -143,9 +162,14 @@ def parse_operation_item(
 
         read_scope = op_params.get("type", op_params.get("read_scope", "all"))
         if protocol == Protocol.NETCONF:
-            p_opts = NetconfOptions(source=source)
+            p_opts = NetconfOptions(source=source, device=eff_device)
         else:
-            p_opts = GNMIOptions(encoding=op_params.get("encoding", "json_ietf"))
+            encoding = str(op_params.get("encoding", "json_ietf") or "json_ietf").strip().lower()
+            if encoding not in VALID_GNMI_ENCODINGS:
+                raise FileConfigError(
+                    f"Unsupported gNMI encoding '{encoding}'. Valid encodings: {sorted(VALID_GNMI_ENCODINGS)}"
+                )
+            p_opts = GNMIOptions(encoding=encoding)
 
         return GetOperation(
             selector=selector,
@@ -155,82 +179,52 @@ def parse_operation_item(
         )
 
     elif op_norm in ("edit-config", "set"):
-        is_gnmi_set = (
-            protocol == Protocol.GNMI
-            or any(k in op_params for k in ("update", "replace", "delete"))
-        ) and not any(k in op_params for k in ("nc_config", "target_datastore", "target"))
+        def _parse_strict_mutations(items_raw: Any, op_type: ChangeType) -> List[Change]:
+            if not items_raw:
+                return []
+            items = items_raw if isinstance(items_raw, list) else [items_raw]
+            parsed: List[Change] = []
+            for item in items:
+                try:
+                    p, t, v = parse_typed_mutation(item)
+                except ValueError as e:
+                    raise FileConfigError(str(e)) from None
+                parsed.append(Change(path=p, operation=op_type, value=v, type=t))
+            return parsed
 
-        if is_gnmi_set:
+        if protocol == Protocol.GNMI:
+            if any(k in op_params for k in ("nc_config", "config")):
+                raise FileConfigError("gNMI 'set' does not support NETCONF XML 'config'/'nc_config' payloads.")
             prefix = op_params.get("prefix", "")
             changes_list: List[Change] = []
+            for d_path in _normalize_delete_entries(op_params.get("delete", [])):
+                changes_list.append(Change(path=d_path, operation=ChangeType.DELETE))
+            changes_list.extend(_parse_strict_mutations(op_params.get("update", []), ChangeType.MERGE))
+            changes_list.extend(_parse_strict_mutations(op_params.get("replace", []), ChangeType.REPLACE))
 
-            def _parse_mutation(item: Any, op_type: ChangeType) -> Change:
-                if isinstance(item, str):
-                    if ":::" in item:
-                        p, v = item.split(":::", 1)
-                        return Change(path=p.strip(), operation=op_type, value=v.strip())
-                    else:
-                        raise FileConfigError(
-                            f"Mutation string item '{item}' must follow 'path:::value' notation"
-                        )
-                elif isinstance(item, dict):
-                    path_val = item.get("path")
-                    val = item.get("val", item.get("value"))
-                    type_val = item.get("type")
-
-                    if val is None and path_val and ":::" in str(path_val):
-                        p, v = str(path_val).split(":::", 1)
-                        return Change(path=p.strip(), operation=op_type, value=v.strip(), type=type_val)
-
-                    if val is None:
-                        raise FileConfigError(
-                            f"Missing value for mutation path '{path_val}'. "
-                            "Provide 'val' / 'value' or use 'path:::value' syntax."
-                        )
-                    if not path_val:
-                        raise FileConfigError(f"Missing path in mutation item: {item}")
-
-                    return Change(path=path_val, operation=op_type, value=val, type=type_val)
-                elif isinstance(item, (list, tuple)) and len(item) == 2:
-                    return Change(path=item[0], operation=op_type, value=item[1])
-                else:
-                    raise FileConfigError(f"Invalid mutation item structure: {item}")
-
-            # 1. delete
-            del_items = op_params.get("delete", [])
-            if isinstance(del_items, str):
-                del_items = [del_items]
-            for d in del_items:
-                if isinstance(d, str):
-                    p = d.split(":::", 1)[0].strip() if ":::" in d else d.strip()
-                    changes_list.append(Change(path=p, operation=ChangeType.DELETE))
-                elif isinstance(d, dict) and "path" in d:
-                    p = str(d["path"]).split(":::", 1)[0].strip() if ":::" in str(d["path"]) else str(d["path"]).strip()
-                    changes_list.append(Change(path=p, operation=ChangeType.DELETE))
-                else:
-                    raise FileConfigError(f"Invalid delete item structure: {d}")
-
-            # 2. update (merge)
-            upd_items = op_params.get("update", [])
-            if isinstance(upd_items, (str, dict)) and not isinstance(upd_items, list):
-                upd_items = [upd_items]
-            for u in upd_items:
-                changes_list.append(_parse_mutation(u, ChangeType.MERGE))
-
-            # 3. replace
-            rep_items = op_params.get("replace", [])
-            if isinstance(rep_items, (str, dict)) and not isinstance(rep_items, list):
-                rep_items = [rep_items]
-            for r in rep_items:
-                changes_list.append(_parse_mutation(r, ChangeType.REPLACE))
-
-            gnmi_opts = GNMIOptions(encoding=op_params.get("encoding", "json_ietf"))
+            encoding = str(op_params.get("encoding", "json_ietf") or "json_ietf").strip().lower()
+            if encoding not in VALID_GNMI_ENCODINGS:
+                raise FileConfigError(
+                    f"Unsupported gNMI encoding '{encoding}'. Valid encodings: {sorted(VALID_GNMI_ENCODINGS)}"
+                )
+            gnmi_opts = GNMIOptions(encoding=encoding)
             return SetOperation(
                 changes=tuple(changes_list),
                 prefix=prefix,
                 protocol_options=gnmi_opts,
                 op_id=final_op_id,
             )
+
+        # NETCONF edit-config / set
+        prefix = op_params.get("prefix", "")
+        nc_changes: List[Change] = []
+        for d_path in _normalize_delete_entries(op_params.get("delete", [])):
+            nc_changes.append(Change(path=d_path, operation=ChangeType.DELETE))
+        for r_path in _normalize_delete_entries(op_params.get("remove", [])):
+            nc_changes.append(Change(path=r_path, operation=ChangeType.REMOVE))
+        nc_changes.extend(_parse_strict_mutations(op_params.get("update", []), ChangeType.MERGE))
+        nc_changes.extend(_parse_strict_mutations(op_params.get("replace", []), ChangeType.REPLACE))
+        nc_changes.extend(_parse_strict_mutations(op_params.get("create", []), ChangeType.CREATE))
 
         target_ds = op_params.get("target_datastore") or op_params.get("target", "candidate")
         raw_cfg = op_params.get("config") or op_params.get("nc_config")
@@ -253,6 +247,7 @@ def parse_operation_item(
             error_option=err_opt,
             test_option=test_opt,
             commit=commit_val,
+            device=eff_device,
             lock_target=bool(lock_val),
             validate_candidate=bool(val_candidate),
             confirmed=bool(confirmed_val),
@@ -261,8 +256,33 @@ def parse_operation_item(
             persist_id=persist_id_val,
         )
         return EditConfigOperation(
-            changes=(),
+            changes=tuple(nc_changes),
+            prefix=prefix,
             protocol_options=nc_opts,
+            op_id=final_op_id,
+        )
+
+    elif op_norm == "subscribe":
+        ref_name = op_params.get("ref") or op_params.get("subscription_ref")
+        if ref_name:
+            catalog = subscriptions_catalog or {}
+            if ref_name not in catalog:
+                raise FileConfigError(f"subscription {ref_name} not found")
+            merged_sub = dict(catalog[ref_name])
+            for k, v in op_params.items():
+                if k not in ("ref", "subscription_ref", "id", "op_id", "name"):
+                    merged_sub[k] = v
+            sub_name = str(ref_name)
+            sub_cfg = merged_sub
+        else:
+            sub_name = str(op_params.get("subscription_name") or op_params.get("stream_name") or final_op_id)
+            sub_cfg = op_params
+
+        return build_subscribe_operation(
+            sub_name=sub_name,
+            sub_cfg=sub_cfg,
+            protocol=protocol,
+            default_device=eff_device,
             op_id=final_op_id,
         )
 
@@ -302,5 +322,6 @@ def parse_operation_item(
 
     else:
         raise FileConfigError(
-            f"Unsupported operation type '{op_name}'. Available: [capability, get, get-config, get-schema, edit-config, set, lock, unlock, commit, cancel-commit, discard-changes, validate]"
+            f"Unsupported operation type '{op_name}'. Available: "
+            "[capability, get, get-config, get-schema, edit-config, set, subscribe, lock, unlock, commit, cancel-commit, discard-changes, validate]"
         )

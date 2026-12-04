@@ -68,13 +68,17 @@ from cli.normalizers import (
     _normalize_mode_token,
     _normalize_mutation_entries,
     _parse_schema_config,
+    build_subscribe_operation,
     extract_filter_expression,
+    load_global_settings,
+    parse_typed_mutation,
     resolve_delivery_mode,
 )
 from cli.cli_args import (
     PairedAction,
     _parse_cli_mutation_flags,
     _parse_paired_options,
+    add_common_args,
     add_schema_args,
     build_args,
     gnmi_args,
@@ -93,19 +97,32 @@ from cli.file_builder import (
 
 def config_builder(args: Any) -> ParsedConfig:
     """Builds an appropriate `ParsedConfig` class from CLI arguments or YAML config."""
-    config_file = getattr(args, 'config', '') or getattr(args, 'global_config', '')
-    if config_file and (getattr(args, 'protocol', None) is None or getattr(args, 'operation', None) is None):
-        protocol = getattr(args, 'protocol', 'unknown')
-        parsed = FileConfigBuilder(config_file, protocol=protocol).build()
-        if getattr(args, 'stats', False):
-            parsed.stats = True
-        if getattr(args, 'stats_format', None):
-            parsed.stats_format = args.stats_format
-        if getattr(args, 'stats_file', None):
-            parsed.stats_file = args.stats_file
-        return parsed
-    else:
-        return CLIConfigBuilder(args).build()
+    global_config_file = getattr(args, 'global_config', '')
+    global_settings = load_global_settings(global_config_file) if global_config_file else None
+
+    protocol = getattr(args, 'protocol', None)
+    protocol_config = getattr(args, 'protocol_config', '')
+    if not protocol_config and getattr(args, 'operation', None) is None:
+        protocol_config = getattr(args, 'config', '') or ''
+
+    if protocol_config:
+        if not protocol:
+            raise FileConfigError(
+                "A protocol subcommand ('gnmi' or 'netconf') is required when loading a protocol YAML via -c/--config."
+            )
+        return FileConfigBuilder(
+            protocol_config,
+            protocol=protocol,
+            global_settings=global_settings,
+            cli_overrides=args,
+        ).build()
+
+    if global_settings is not None and not protocol:
+        raise FileConfigError(
+            "--global-config (-g) only sets global defaults and requires a protocol subcommand ('gnmi' or 'netconf')."
+        )
+
+    return CLIConfigBuilder(args, global_settings=global_settings).build()
 
 
 def parse_args(args: Optional[List[str]] = None) -> ParsedConfig:

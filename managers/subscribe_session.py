@@ -204,6 +204,8 @@ class SubscribeSession:
                 client_kwargs.pop(k, None)
             if hasattr(self, 'insecure'):
                 client_kwargs.setdefault('insecure', self.insecure)
+            if 'device' not in client_kwargs and self.protocol_options is not None and getattr(self.protocol_options, 'device', None):
+                client_kwargs['device'] = self.protocol_options.device
             client_kwargs.setdefault('stats_recorder', self.stats_recorder)
 
             with ClientFactory.get_client(

@@ -23,14 +23,18 @@
 python client_main.py [connection & output options] gnmi <operation> [operation options]
 ```
 
-#### Common Connection & Output Flags
-* `-t, --target <IP:PORT>`: Target router endpoint (e.g. `172.20.20.2:57401`).
+#### Common Connection, Execution & Output Flags
+Common flags can be placed either before `gnmi` or after the operation subcommand (or loaded as defaults via `-g / --global-config <settings.yaml>`):
+* `-g, --global-config <FILE>`: Shared global settings YAML (`global:`, `devices:`, `outputs:`, `schema:`, logging, stats).
+* `-t, --target <IP:PORT>` / `--device-id <ID>`: Target router endpoint (e.g. `172.20.20.2:57401`) or registered device ID from `devices:`.
 * `-u, --username <USER>` / `-p, --password <PASS>`: Authentication credentials.
 * `-i, --insecure`: Use plaintext gRPC (disable TLS).
 * `--tls-ca <FILE>`, `--tls-cert <FILE>`, `--tls-key <FILE>`: TLS mutual authentication certificates.
+* `--timeout <SEC>`, `--retry-count <N>`, `--validate-only`: Execution timeout, retry count, and offline schema validation-only mode.
 * `--output-format {json,text,xml}`: Output format (default: `json`).
 * `--output-type {stdout,stderr,file,syslog}`: Destination sink (default: `stdout`).
 * `--output-file <PATH>`: Destination file when `--output-type file` is selected.
+* `--output-syslog-host <HOST>`, `--output-syslog-port <PORT>`: Syslog target when `--output-type syslog` is selected.
 * `-e, --encoding {json_ietf,json,bytes,proto,ascii}`: gNMI wire encoding (default: `json_ietf`).
 
 ---
@@ -48,13 +52,13 @@ python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
 Query operational state or configuration for a specific path:
 ```bash
 python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
-  gnmi get --path '/interfaces/interface[name=mgmt0]/state'
+  gnmi get --path 'openconfig:/interfaces/interface[name=mgmt0]/state'
 ```
 
 Query with a common prefix and multiple paths:
 ```bash
 python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
-  gnmi get --prefix '/interfaces/interface[name=mgmt0]' \
+  gnmi get --prefix 'openconfig:/interfaces/interface[name=mgmt0]' \
            --path 'state/oper-status' \
            --path 'state/counters'
 ```
@@ -62,38 +66,42 @@ python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
 #### Recipe 3: Set Configuration Mutations
 Apply atomic configuration modifications using `update`, `replace`, or `delete`.
 
-**Update a single leaf value inline:**
+**Update a single leaf value inline (paired flags with explicit `--update-type`):**
 ```bash
 python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
-  gnmi set --update-path '/interfaces/interface[name=mgmt0]/config/description' \
+  gnmi set --update-path 'openconfig:/interfaces/interface[name=mgmt0]/config/description' \
+           --update-type string \
            --update-value 'Configured-via-gNMI'
 ```
 
-**Alternative paired syntax (`PATH:::VALUE`):**
+**Alternative inline syntax (`PATH:::TYPE:::VALUE`):**
 ```bash
 python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
-  gnmi set --update '/interfaces/interface[name=mgmt0]/config/description:::Configured-via-gNMI'
+  gnmi set --update 'openconfig:/interfaces/interface[name=mgmt0]/config/description:::string:::Configured-via-gNMI'
 ```
 
-**Replace from a JSON payload file (`PATH:::@file`):**
+**Replace from a JSON payload file (paired flags):**
 ```bash
 python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
-  gnmi set --replace '/system/config:::@system_config.json'
+  gnmi set --replace-path 'openconfig:/system/config' \
+           --replace-type json_ietf \
+           --replace-file system_config.json
 ```
 
 **Delete a container or leaf:**
 ```bash
 python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
-  gnmi set --delete '/interfaces/interface[name=mgmt0]/config/description'
+  gnmi set --delete 'openconfig:/interfaces/interface[name=mgmt0]/config/description'
 ```
 
 #### Recipe 4: Streaming Telemetry (STREAM Mode)
 
 **Periodic Sampling (SAMPLE):**
-Receive updates every 10 seconds:
+Receive updates every 10 seconds (optionally with `--heartbeat-interval` and `--suppress-redundant`):
 ```bash
 python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
   gnmi subscribe --mode stream --sub-mode sample --sample-interval 10 \
+                 --heartbeat-interval 60 --suppress-redundant \
                  --path '/interfaces/interface[name=mgmt0]/state/counters'
 ```
 
@@ -102,7 +110,7 @@ Receive immediate notifications only when values mutate:
 ```bash
 python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
   gnmi subscribe --mode stream --sub-mode on_change \
-                 --path '/interfaces/interface[name=mgmt0]/state/oper-status'
+                 --path 'openconfig:/interfaces/interface[name=mgmt0]/state/oper-status'
 ```
 
 #### Recipe 5: Snapshot (ONCE) and Interactive Polling (POLL)
@@ -110,23 +118,23 @@ python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
 **One-Time Snapshot:**
 ```bash
 python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
-  gnmi subscribe --mode once --path '/interfaces/interface[name=mgmt0]'
+  gnmi subscribe --mode once --path 'openconfig:/interfaces/interface[name=mgmt0]'
 ```
 
 **Interactive On-Demand Polling (POLL Mode):**
 Starts an interactive terminal menu allowing you to trigger on-demand telemetry polls:
 ```bash
 python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
-  gnmi subscribe --mode poll --path '/interfaces/interface[name=mgmt0]/state'
+  gnmi subscribe --mode poll --path 'openconfig:/interfaces/interface[name=mgmt0]/state'
 ```
 
 #### Recipe 6: Strict Offline YANG Validation
-Validate paths and payload values against local YANG definitions using the built-in `libyang` engine before transmitting to the device:
+Validate paths and payload values against local YANG definitions using the built-in `libyang` engine before transmitting to the device (when `--validate-schema` is enabled, `--update-type` / `--replace-type` on paired flags may be omitted):
 ```bash
 python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
   --yang-dir ./yang/srlinux \
   --validate-schema \
-  gnmi set --update-path '/interfaces/interface[name=mgmt0]/config/description' \
+  gnmi set --update-path 'openconfig:/interfaces/interface[name=mgmt0]/config/description' \
            --update-value 'Valid-Description'
 ```
 
@@ -134,16 +142,17 @@ python client_main.py -t 172.20.20.2:57401 -u admin -p NokiaSrl1! -i \
 
 ## 3. YAML Configuration Pipelines
 
-Using YAML allows you to define complex multi-target operations or sequential operational pipelines in a repeatable, version-controlled file.
+Using YAML allows you to separate shared environment settings (`-g / --global-config`) from protocol pipelines (`gnmi -c`):
 
-Launch YAML configs using:
 ```bash
 python client_main.py gnmi -c pipeline.yaml
+# Or with global defaults:
+python client_main.py -g global.yaml gnmi -c pipeline.yaml
 ```
 
 ### 3.1 Sequential Operational Pipeline
 
-Execute a sequence of dependent operations (e.g., Query -> Mutate -> Verify -> Delete) over a single persistent session:
+Execute a sequence of dependent operations (e.g., Query -> Mutate -> Verify -> Delete) over a single persistent session (YAML `set` mutations use `PATH:::TYPE:::VALUE` strings):
 
 ```yaml
 protocol: "gnmi"
@@ -160,17 +169,17 @@ targets:
       # Step 2: Read current hostname
       - get:
           path:
-            - "/system/state/hostname"
+            - "openconfig:/system/state/hostname"
 
-      # Step 3: Apply mutation
+      # Step 3: Apply mutation using PATH:::TYPE:::VALUE
       - set:
           update:
-            - path: "/interfaces/interface[name=mgmt0]/config/description:::Managed-via-YAML"
+            - "openconfig:/interfaces/interface[name=mgmt0]/config/description:::string:::Managed-via-YAML"
 
       # Step 4: Verify mutation
       - get:
           path:
-            - "/interfaces/interface[name=mgmt0]/config/description"
+            - "openconfig:/interfaces/interface[name=mgmt0]/config/description"
 
 outputs:
   default_output:
@@ -192,7 +201,7 @@ subscriptions:
     encoding: "json_ietf"
     subscription:
       path:
-        - '/interfaces/interface[name="mgmt0"]/state/counters'
+        - 'openconfig:/interfaces/interface[name="mgmt0"]/state/counters'
       mode: "sample"
       sample_interval: 15
 
@@ -201,7 +210,7 @@ subscriptions:
     encoding: "json_ietf"
     subscription:
       path:
-        - '/interfaces/interface[name="mgmt0"]/state/oper-status'
+        - 'openconfig:/interfaces/interface[name="mgmt0"]/state/oper-status'
       mode: "on_change"
 
 targets:

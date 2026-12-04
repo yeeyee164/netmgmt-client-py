@@ -448,14 +448,29 @@ class NETCONFFormatter(ProtocolFormatter):
         return xml_str
 
     def format_xml(self, raw_data, **meta):
-        """Uses minidom to return beautify indented XML."""
+        """Returns indented XML when `pretty=True` (default), or compact XML when `pretty=False`."""
         rpc = meta.get('rpc', '')
+        pretty = meta.get('pretty', True)
 
         # in response of <hello> message
         if rpc == 'capability':
             return "\n".join(str(c) for c in raw_data) if isinstance(raw_data, list) else str(raw_data)
 
         xml_str = getattr(raw_data, 'xml', str(raw_data))
+
+        if not pretty:
+            if etree is not None:
+                try:
+                    parser = etree.XMLParser(remove_blank_text=True)
+                    root = etree.fromstring(xml_str.encode('utf-8'), parser=parser)
+                    return etree.tostring(root, encoding='unicode')
+                except Exception:
+                    pass
+            try:
+                dom = xml.dom.minidom.parseString(xml_str)
+                return dom.toxml()
+            except Exception:
+                return xml_str
 
         try:
             dom = xml.dom.minidom.parseString(xml_str)

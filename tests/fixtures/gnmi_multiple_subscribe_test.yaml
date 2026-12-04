@@ -13,7 +13,7 @@ subscriptions:
   interfaces_B:
     mode: "stream"
     encoding: "json_ietf"
-    update_only:
+    update_only: true
     subscription:
       path:
       - 'ipi:/interfaces/interface[name="TenGi0/10"]/state/counters'

@@ -10,8 +10,7 @@ targets:
           delete:
             - "openconfig:/interfaces/interface[name=mgmt0]/config/description"
           update:
-            - path: "openconfig:/interfaces/interface[name=mgmt0]/config/description"
-              val: "YAML-Set-Test"
+            - "openconfig:/interfaces/interface[name=mgmt0]/config/description:::string:::YAML-Set-Test"
 
 outputs:
   default_output:

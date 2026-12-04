@@ -551,17 +551,17 @@ targets:
         self.assertEqual(op_get.selector.prefix, "openconfig:")
         self.assertEqual(op_get.selector.paths, ("system/state/hostname",))
 
-        # 3. Set with structured mappings, string delimiter, and delete
+        # 3. Set with strict PATH:::TYPE:::VALUE notation and delete
         op_set = parse_operation_item({
             "set": {
                 "prefix": "openconfig:",
                 "delete": ["interfaces/interface[name=mgmt0]/config/description"],
                 "update": [
-                    {"path": "interfaces/interface[name=mgmt0]/config/description", "val": "desc1", "type": "string"},
-                    "system/config/hostname:::spine-01",
+                    "interfaces/interface[name=mgmt0]/config/description:::string:::desc1",
+                    "system/config/hostname:::string:::spine-01",
                 ],
                 "replace": [
-                    {"path": "interfaces/interface[name=mgmt0]/config/mtu:::1500"}
+                    "interfaces/interface[name=mgmt0]/config/mtu:::uint16:::1500"
                 ]
             }
         }, protocol=Protocol.GNMI)
@@ -573,21 +573,23 @@ targets:
         self.assertEqual(op_set.changes[0].path, "interfaces/interface[name=mgmt0]/config/description")
         self.assertEqual(op_set.changes[0].operation, ChangeType.DELETE)
 
-        # update 1 (structured)
+        # update 1
         self.assertEqual(op_set.changes[1].path, "interfaces/interface[name=mgmt0]/config/description")
         self.assertEqual(op_set.changes[1].operation, ChangeType.MERGE)
         self.assertEqual(op_set.changes[1].value, "desc1")
         self.assertEqual(op_set.changes[1].type, "string")
 
-        # update 2 (string delimiter)
+        # update 2
         self.assertEqual(op_set.changes[2].path, "system/config/hostname")
         self.assertEqual(op_set.changes[2].operation, ChangeType.MERGE)
         self.assertEqual(op_set.changes[2].value, "spine-01")
+        self.assertEqual(op_set.changes[2].type, "string")
 
-        # replace 1 (path with delimiter and omitted val)
+        # replace 1
         self.assertEqual(op_set.changes[3].path, "interfaces/interface[name=mgmt0]/config/mtu")
         self.assertEqual(op_set.changes[3].operation, ChangeType.REPLACE)
         self.assertEqual(op_set.changes[3].value, "1500")
+        self.assertEqual(op_set.changes[3].type, "uint16")
 
     def test_parse_gnmi_set_error_handling(self):
         from cli.cmd import parse_operation_item, FileConfigError
@@ -595,12 +597,20 @@ targets:
         # String without delimiter
         with self.assertRaises(FileConfigError) as ctx:
             parse_operation_item({"set": {"update": ["invalid-string-no-delimiter"]}}, protocol=Protocol.GNMI)
-        self.assertIn("must follow 'path:::value' notation", str(ctx.exception))
+        self.assertIn("Expected 'PATH:::TYPE:::VALUE' notation", str(ctx.exception))
 
-        # Dict without val and without delimiter in path
+        # 2-part PATH:::VALUE is rejected
         with self.assertRaises(FileConfigError) as ctx:
-            parse_operation_item({"set": {"update": [{"path": "/some/path"}]}}, protocol=Protocol.GNMI)
-        self.assertIn("Missing value for mutation path", str(ctx.exception))
+            parse_operation_item({"set": {"update": ["/some/path:::value"]}}, protocol=Protocol.GNMI)
+        self.assertIn("Expected 'PATH:::TYPE:::VALUE' notation", str(ctx.exception))
+
+        # Structured dict items are rejected in favor of PATH:::TYPE:::VALUE
+        with self.assertRaises(FileConfigError):
+            parse_operation_item({"set": {"update": [{"path": "/some/path", "val": "v", "type": "string"}]}}, protocol=Protocol.GNMI)
+
+        # Unsupported value type is rejected
+        with self.assertRaises(FileConfigError):
+            parse_operation_item({"set": {"update": ["/some/path:::unknown_type:::v"]}}, protocol=Protocol.GNMI)
 
     def test_file_config_builder_gnmi_operations_list_and_deprecation(self):
         import tempfile
@@ -620,8 +630,7 @@ targets:
             - "openconfig:/system/state/hostname"
       - set:
           update:
-            - path: "openconfig:/interfaces/interface[name=mgmt0]/config/description"
-              val: "test"
+            - "openconfig:/interfaces/interface[name=mgmt0]/config/description:::string:::test"
 """
         with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
             f.write(valid_yaml)

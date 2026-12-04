@@ -15,7 +15,7 @@
   * Candidate verification: `--validate` (`<validate>` RPC).
   * Atomic commits: `--commit`, `--confirmed`, `--confirm-timeout`.
   * Safe error handling: automatic `<discard-changes>` on `RPCError`.
-* **`commit` / `discard-changes` / `cancel-commit`**: Standalone transaction lifecycle operations.
+* **`lock` / `unlock` / `validate` / `commit` / `discard-changes` / `cancel-commit`**: Standalone transaction lifecycle operations.
 * **`subscribe`**: Stream asynchronous event notifications in real time via RFC 5277.
 
 ---
@@ -28,14 +28,18 @@
 python client_main.py [connection & output options] netconf <operation> [operation options]
 ```
 
-#### Common Connection & Output Flags
-* `-t, --target <IP:PORT>`: Target NETCONF endpoint (e.g. `172.20.20.2:830`).
+#### Common Connection, Execution & Output Flags
+Common flags can be placed either before `netconf` or after the operation subcommand (or loaded as defaults via `-g / --global-config <settings.yaml>`):
+* `-g, --global-config <FILE>`: Shared global settings YAML (`global:`, `devices:`, `outputs:`, `schema:`, logging, stats).
+* `-t, --target <IP:PORT>` / `--device-id <ID>`: Target NETCONF endpoint (e.g. `172.20.20.2:830`) or registered device ID from `devices:`.
 * `-u, --username <USER>` / `-p, --password <PASS>`: Authentication credentials.
 * `--device <NAME>`: Vendor driver for `ncclient` (e.g., `default`, `sros`, `junos`, `iosxr`).
 * `--ssh-key <PATH>`: Path to private SSH key for key-based authentication.
+* `--timeout <SEC>`, `--retry-count <N>`, `--validate-only`: Execution timeout, retry count, and offline schema validation-only mode.
 * `--output-format {json,xml,text}`: Output format (default: `json`).
 * `--output-type {stdout,stderr,file,syslog}`: Destination sink (default: `stdout`).
 * `--output-file <PATH>`: Destination file when `--output-type file` is used.
+* `--output-syslog-host <HOST>`, `--output-syslog-port <PORT>`: Syslog target when `--output-type syslog` is used.
 
 ---
 
@@ -136,6 +140,8 @@ python client_main.py -t 172.20.20.2:830 -u admin -p NokiaSrl1! \
 Launch multi-step NETCONF pipelines using:
 ```bash
 python client_main.py netconf -c pipeline.yaml
+# Or with global defaults:
+python client_main.py -g global.yaml netconf -c pipeline.yaml
 ```
 
 ### 3.1 Transactional Multi-Step Pipeline
@@ -185,10 +191,15 @@ outputs:
 
 ### 3.2 RFC 5277 Event Notification Stream
 
-Subscribe to telemetry notifications and route events to a Syslog server:
+Subscribe to telemetry notifications via reusable top-level `subscriptions:` or inline `- subscribe:` inside `operations:`, and route events to a Syslog server:
 
 ```yaml
 protocol: "netconf"
+
+subscriptions:
+  netconf_events:
+    stream_name: "NETCONF"
+    poll_timeout: 1.0
 
 targets:
   172.20.20.2:830:
@@ -196,8 +207,7 @@ targets:
     password: "NokiaSrl1!"
     operations:
       - subscribe:
-          stream_name: "NETCONF"
-          poll_timeout: 1.0
+          ref: "netconf_events"
 
 outputs:
   syslog_sink:

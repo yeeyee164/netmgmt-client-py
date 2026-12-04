@@ -7,9 +7,13 @@ from cli.models import (
 from cli.normalizers import (
     resolve_delivery_mode,
     extract_filter_expression,
+    load_global_settings,
+    parse_typed_mutation,
+    build_subscribe_operation,
 )
 from cli.cli_args import (
     build_args,
+    add_common_args,
     add_schema_args,
     netconf_args,
     gnmi_args,
@@ -47,8 +51,12 @@ __all__ = [
     "parse_operation_item",
     "resolve_delivery_mode",
     "extract_filter_expression",
+    "load_global_settings",
+    "parse_typed_mutation",
+    "build_subscribe_operation",
     "session_to_execution_request",
     "execution_request_to_session",
+    "add_common_args",
     "add_schema_args",
     "netconf_args",
     "gnmi_args",
