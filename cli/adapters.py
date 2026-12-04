@@ -26,7 +26,11 @@ from config.operations import (
 from config.selectors import FilterSelector
 
 
-def session_to_execution_request(session: SessionConfig, device_id: Optional[str] = None) -> ExecutionRequestDTO:
+def session_to_execution_request(
+    session: SessionConfig,
+    device_id: Optional[str] = None,
+    validate_only: bool = False,
+) -> ExecutionRequestDTO:
     """
     Converts an internal SessionConfig to an external ExecutionRequestDTO.
     """
@@ -71,6 +75,8 @@ def session_to_execution_request(session: SessionConfig, device_id: Optional[str
                 ds = po.source_datastore
             elif po is not None and hasattr(po, "source") and po.source:
                 ds = po.source
+            if po is not None and hasattr(po, "device") and po.device and po.device != "default":
+                opts["device"] = po.device
             step_dtos.append(OperationStepDTO(
                 op_type="get_config" if isinstance(op, GetConfigOperation) or (adhoc.protocol == "netconf" and getattr(op, "read_scope", "") == "config") else "get",
                 op_id=op_id,
@@ -112,6 +118,7 @@ def session_to_execution_request(session: SessionConfig, device_id: Optional[str
                     "confirm_timeout",
                     "persist",
                     "persist_id",
+                    "device",
                 ]:
                     if hasattr(po, k):
                         opts[k] = getattr(po, k)
@@ -152,7 +159,7 @@ def session_to_execution_request(session: SessionConfig, device_id: Optional[str
             sub_opts: Dict[str, Any] = {"subscription_name": getattr(op, "subscription_name", "sub")}
             po = getattr(op, "protocol_options", None)
             if po is not None:
-                for k in ["encoding", "updates_only", "stream_name", "start_time", "stop_time", "poll_timeout"]:
+                for k in ["encoding", "updates_only", "stream_name", "start_time", "stop_time", "poll_timeout", "device"]:
                     if hasattr(po, k):
                         sub_opts[k] = getattr(po, k)
             step_dtos.append(OperationStepDTO(
@@ -194,7 +201,9 @@ def session_to_execution_request(session: SessionConfig, device_id: Optional[str
         schema_validate=schema_validate,
         schema_auto_discovery=schema_auto_discovery,
         schema_auto_fetch=schema_auto_fetch,
+        validate_only=bool(validate_only),
         timeout_seconds=session.execution.timeout if hasattr(session, "execution") and session.execution else 30,
+        retry_count=session.execution.retry_count if hasattr(session, "execution") and session.execution else 0,
         times=session.execution.times if hasattr(session, "execution") and session.execution else 1,
         continue_on_error=session.execution.continue_on_error if hasattr(session, "execution") and session.execution else False,
     )

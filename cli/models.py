@@ -41,13 +41,16 @@ class ParsedConfig:
     stats: bool = False
     stats_format: str = "table"
     stats_file: Optional[str] = None
+    validate_only: bool = False
 
     def __post_init__(self):
         if self.sessions and not self.requests:
             for s in self.sessions:
                 try:
                     from cli.adapters import session_to_execution_request
-                    self.requests.append(session_to_execution_request(s))
+                    self.requests.append(
+                        session_to_execution_request(s, validate_only=self.validate_only)
+                    )
                 except Exception as exc:
                     logger.debug("Skipping session->request adaptation in ParsedConfig: %s", exc)
         elif self.requests and not self.sessions:

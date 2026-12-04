@@ -27,6 +27,14 @@ VALID_FILTER_TYPES: frozenset[str] = frozenset({"xpath", "subtree"})
 VALID_GNMI_ENCODINGS: frozenset[str] = frozenset({
     "json", "json_ietf", "bytes", "proto", "ascii"
 })
+VALID_GNMI_VALUE_TYPES: frozenset[str] = frozenset({
+    "string", "str", "bool", "boolean",
+    "int", "int8", "int16", "int32", "int64",
+    "uint", "uint8", "uint16", "uint32", "uint64",
+    "float", "double", "decimal", "decimal64",
+    "json", "json_raw", "json_ietf", "json-ietf",
+    "bytes", "ascii",
+})
 
 PROTOCOL_OPERATION_MATRIX: dict[str, frozenset[str]] = {
     "gnmi": frozenset({
@@ -382,6 +390,7 @@ class ExecutionRequestDTO:
         validate_only: When True, runs only offline schema validation without opening device connection.
         timeout_seconds: Per-request connection and execution timeout in seconds (default: 30, max: 3600).
         times: Repetition count for repeating unary executions (default: 1, max: 1000).
+        retry_count: Maximum number of retries.
         continue_on_error: When True, continues executing sequential operations despite errors (default: False).
     """
     device_id: Optional[str] = None
@@ -397,6 +406,7 @@ class ExecutionRequestDTO:
     schema_auto_fetch: bool = True
     validate_only: bool = False
     timeout_seconds: int = 30
+    retry_count: int = 0
     times: int = 1
     continue_on_error: bool = False
 
@@ -422,6 +432,12 @@ class ExecutionRequestDTO:
             raise InvalidRequestError(
                 f"ExecutionRequestDTO 'timeout_seconds' ({self.timeout_seconds}) exceeds maximum allowed ({MAX_TIMEOUT_SECONDS}).",
                 error_code="INVALID_TIMEOUT",
+            )
+
+        if not isinstance(self.retry_count, int) or isinstance(self.retry_count, bool) or self.retry_count < 0:
+            raise InvalidRequestError(
+                "ExecutionRequestDTO 'retry_count' cannot be negative.",
+                error_code="INVALID_OPTIONS",
             )
 
         if not isinstance(self.times, int) or isinstance(self.times, bool) or self.times < 0:

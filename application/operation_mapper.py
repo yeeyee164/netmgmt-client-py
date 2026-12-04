@@ -111,6 +111,7 @@ class OperationRequestMapper:
             else:
                 proto_opts = NetconfOptions(
                     source_datastore=step.datastore if step.datastore != "all" else "running",
+                    device=str(step.options.get("device", "default") or "default"),
                 )
             read_scope = step.options.get(
                 "read_scope",
@@ -198,6 +199,7 @@ class OperationRequestMapper:
                     confirm_timeout=conf_timeout,
                     persist=str(step.options.get("persist", "") or ""),
                     persist_id=str(step.options.get("persist_id", "") or ""),
+                    device=str(step.options.get("device", "default") or "default"),
                 )
             if op_type in ("edit_config", "edit") and proto == Protocol.NETCONF:
                 return EditConfigOperation(
@@ -281,6 +283,7 @@ class OperationRequestMapper:
                     start_time=step.options.get("start_time"),
                     stop_time=step.options.get("stop_time"),
                     poll_timeout=step.options.get("poll_timeout", 1.0),
+                    device=str(step.options.get("device", "default") or "default"),
                 )
             return SubscribeOperation(
                 selector=selector,
@@ -321,7 +324,7 @@ class OperationRequestMapper:
 
         execution = ExecutionConfig(
             timeout=request.timeout_seconds,
-            retry_count=1,
+            retry_count=getattr(request, "retry_count", 0),
             times=1,  # Repetition multiplier is handled authoritatively by Application Service Layer
             continue_on_error=getattr(request, "continue_on_error", False),
         )
@@ -331,7 +334,7 @@ class OperationRequestMapper:
             yang_dirs=tuple(Path(p) for p in request.schema_dirs),
             cache_dir=Path(request.schema_cache_dir) if request.schema_cache_dir else None,
             profile=request.schema_profile_id,
-            validate=bool(request.schema_validate or request.schema_profile_id or request.schema_dirs),
+            validate=bool(request.schema_validate),
             auto_discovery=request.schema_auto_discovery,
             auto_fetch=request.schema_auto_fetch,
         )

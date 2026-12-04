@@ -14,10 +14,10 @@ targets:
           path:
             - "openconfig:/system/state/hostname"
 
-      # Step 3: Apply mutation using path:::value notation
+      # Step 3: Apply mutation using PATH:::TYPE:::VALUE notation
       - set:
           update:
-            - path: "openconfig:/interfaces/interface[name=mgmt0]/config/description:::Pipeline-Managed-Interface"
+            - "openconfig:/interfaces/interface[name=mgmt0]/config/description:::string:::Pipeline-Managed-Interface"
 
       # Step 4: Validate mutated config
       - get:

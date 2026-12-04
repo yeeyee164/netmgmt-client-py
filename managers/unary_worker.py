@@ -192,6 +192,10 @@ class BaseUnaryWorker:
             client_kwargs.setdefault('insecure', self.insecure)
         if hasattr(self, 'schema') and self.schema:
             client_kwargs.setdefault('schema_config', self.schema)
+        if 'device' not in client_kwargs and self.operation is not None:
+            po = getattr(self.operation, 'protocol_options', None)
+            if po is not None and getattr(po, 'device', None):
+                client_kwargs['device'] = po.device
         client_kwargs.setdefault('stats_recorder', self.stats_recorder)
         raw_ctx = ClientFactory.get_client(
             protocol=self.protocol, target=self.target, 

@@ -226,8 +226,8 @@ class TestGNMISetCIParsing(unittest.TestCase):
         args.debug = False
         args.prefix = "/openconfig-interfaces:interfaces"
         args.encoding = "json_ietf"
-        args.update = ['interface[name="Ethernet8"]/config:::{"description": "Uplink", "enabled": true}']
-        args.replace = ['interface[name="Loopback1"]/config:::{"description": "Replaced"}']
+        args.update = ['interface[name="Ethernet8"]/config:::json_ietf:::{"description": "Uplink", "enabled": true}']
+        args.replace = ['interface[name="Loopback1"]/config:::json_ietf:::{"description": "Replaced"}']
         args.delete = ['interface[name="Ethernet4"]']
         args.updates = []
         args.replaces = []
@@ -263,6 +263,7 @@ class TestGNMISetPairedOptions(unittest.TestCase):
         args = build_args([
             "-t", "10.0.0.1:8080", "gnmi", "set",
             "--update-path", '/interfaces/interface[name="lo123"]/config/description',
+            "--update-type", "string",
             "--update-value", "Loopback123123"
         ])
         builder = CLIConfigBuilder(args)
@@ -270,25 +271,30 @@ class TestGNMISetPairedOptions(unittest.TestCase):
         self.assertEqual(len(parsed.sessions), 1)
         session = parsed.sessions[0]
         self.assertEqual(session.updates, [('/interfaces/interface[name="lo123"]/config/description', 'Loopback123123')])
+        self.assertEqual(session.operation.changes[0].type, "string")
 
     def test_paired_update_file(self):
         args = build_args([
             "-t", "10.0.0.1:8080", "gnmi", "set",
             "--update-path", '/interfaces/interface[name="lo123"]/config',
+            "--update-type", "json_ietf",
             "--update-file", "path/to/payload.json"
         ])
         builder = CLIConfigBuilder(args)
         parsed = builder.build()
         session = parsed.sessions[0]
         self.assertEqual(session.updates, [('/interfaces/interface[name="lo123"]/config', '@path/to/payload.json')])
+        self.assertEqual(session.operation.changes[0].type, "json_ietf")
 
     def test_paired_replace_value_and_file(self):
         args = build_args([
             "-t", "10.0.0.1:8080", "gnmi", "set",
             "--replace-path", '/interfaces/interface[name="lo123"]/config/description',
+            "--replace-type", "string",
             "--replace-value", "ReplacedVal",
             "--replace-path", '/interfaces/interface[name="lo123"]/config',
-            "--replace-file", "@/already/prefixed.json"
+            "--replace-value", "@/already/prefixed.json",
+            "--replace-type", "json_ietf",
         ])
         builder = CLIConfigBuilder(args)
         parsed = builder.build()
@@ -300,9 +306,9 @@ class TestGNMISetPairedOptions(unittest.TestCase):
     def test_interleaved_mixed_updates(self):
         args = build_args([
             "-t", "10.0.0.1:8080", "gnmi", "set",
-            "--update-path", "/path1", "--update-value", "val1",
-            "--update-path", "/path2", "--update-file", "file2.json",
-            "--update-path", "/path3", "--update-value", "val3"
+            "--update-path", "/path1", "--update-type", "string", "--update-value", "val1",
+            "--update-path", "/path2", "--update-file", "file2.json", "--update-type", "json_ietf",
+            "--update-path", "/path3", "--update-type", "string", "--update-value", "val3"
         ])
         builder = CLIConfigBuilder(args)
         parsed = builder.build()
@@ -313,11 +319,12 @@ class TestGNMISetPairedOptions(unittest.TestCase):
             ('/path3', 'val3')
         ])
 
-    def test_combined_legacy_and_paired_options(self):
+    def test_combined_typed_and_paired_options(self):
         args = build_args([
             "-t", "10.0.0.1:8080", "gnmi", "set",
-            "--update", '/interfaces/interface[name="eth1"]/config:::{"description": "legacy"}',
+            "--update", '/interfaces/interface[name="eth1"]/config:::json_ietf:::{"description": "legacy"}',
             "--update-path", '/interfaces/interface[name="lo123"]/config/description',
+            "--update-type", "string",
             "--update-value", "Loopback123123",
             "--delete", '/interfaces/interface[name="eth2"]'
         ])
@@ -328,6 +335,41 @@ class TestGNMISetPairedOptions(unittest.TestCase):
         self.assertEqual(session.updates[0], ('/interfaces/interface[name="eth1"]/config', '{"description": "legacy"}'))
         self.assertEqual(session.updates[1], ('/interfaces/interface[name="lo123"]/config/description', 'Loopback123123'))
         self.assertEqual(session.deletes, ['/interfaces/interface[name="eth2"]'])
+
+    def test_paired_type_required_without_validate_schema(self):
+        args = build_args([
+            "-t", "10.0.0.1:8080", "gnmi", "set",
+            "--update-path", "/path1", "--update-value", "val1"
+        ])
+        with self.assertRaises(ValueError) as ctx:
+            CLIConfigBuilder(args).build()
+        self.assertIn("--update-type is required", str(ctx.exception))
+
+    def test_paired_type_optional_with_validate_schema(self):
+        args = build_args([
+            "-t", "10.0.0.1:8080", "--validate-schema", "gnmi", "set",
+            "--update-path", "/path1", "--update-value", "val1"
+        ])
+        parsed = CLIConfigBuilder(args).build()
+        ch = parsed.sessions[0].operation.changes[0]
+        self.assertEqual(ch.path, "/path1")
+        self.assertIsNone(ch.type)
+        self.assertEqual(ch.value, "val1")
+
+    def test_two_part_update_rejected_and_equals_in_predicate_not_split(self):
+        args_2part = build_args([
+            "-t", "10.0.0.1:8080", "--validate-schema", "gnmi", "set",
+            "--update", "/interfaces/interface[name=mgmt0]/config/description:::val"
+        ])
+        with self.assertRaises(ValueError):
+            CLIConfigBuilder(args_2part).build()
+
+        args_pred = build_args([
+            "-t", "10.0.0.1:8080", "gnmi", "set",
+            "--update", "/interfaces/interface[name=mgmt0]/config/description"
+        ])
+        with self.assertRaises(ValueError):
+            CLIConfigBuilder(args_pred).build()
 
     def test_unpaired_update_path_error(self):
         args = build_args([
@@ -344,6 +386,7 @@ class TestGNMISetPairedOptions(unittest.TestCase):
             "-t", "10.0.0.1:8080", "gnmi", "set",
             "--update-path", "/path1",
             "--update-path", "/path2",
+            "--update-type", "string",
             "--update-value", "val2"
         ])
         builder = CLIConfigBuilder(args)
@@ -395,6 +438,7 @@ class TestGNMISetPairedOptions(unittest.TestCase):
         args = build_args([
             "-t", "10.0.0.1:8080", "gnmi", "set",
             "--update-path", "   ",
+            "--update-type", "string",
             "--update-value", "val"
         ])
         builder = CLIConfigBuilder(args)

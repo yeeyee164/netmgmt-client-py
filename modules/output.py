@@ -1,6 +1,8 @@
 # -*- encoding: utf-8 -*-
 import sys
 import json
+import logging
+import logging.handlers
 
 from modules.formatter import GNMIFormatter, NETCONFFormatter
 from config import(
@@ -28,6 +30,9 @@ class OutputHandler:
         self.file_type = config.output_type
         self.format = config.format
 
+        self._syslog_handler = None
+        self._pretty = self.file_type in (OutputType.STDOUT, OutputType.STDERR)
+
         # Determine the output stream
         if self.file_type == OutputType.STDOUT:
             self.stream = sys.stdout
@@ -36,6 +41,11 @@ class OutputHandler:
         elif self.file_type == OutputType.FILE:
             self.stream = open(str(config.path), 'a')
             print(f"[Output] Created file sink: {config.path}")
+        elif self.file_type == OutputType.SYSLOG:
+            self.stream = None
+            host = str(config.syslog_host)
+            port = int(config.syslog_port or 514)
+            self._syslog_handler = logging.handlers.SysLogHandler(address=(host, port))
         else:
             # default case is STDOUT
             self.stream = sys.stdout
@@ -69,7 +79,7 @@ class OutputHandler:
                     err_payload['rpc'] = rpc
                 err_payload['data'] = None
                 err_payload['error'] = str(error_val)
-                output_str = json.dumps(err_payload, indent=2)
+                output_str = self._dump_json(err_payload)
             elif self.format == 'xml':
                 from xml.sax.saxutils import escape
                 output_str = f"<rpc-error><error-message>{escape(str(error_val))}</error-message></rpc-error>"
@@ -82,8 +92,7 @@ class OutputHandler:
                     output_str = f"\nError: {error_val}"
             else:
                 output_str = str(message)
-            self.stream.write(output_str + '\n')
-            self.stream.flush()
+            self._emit_output(output_str)
             return
 
         # Instantiate protocol formatter
@@ -95,9 +104,9 @@ class OutputHandler:
         if self.format in ['json', 'xml']:
             if self.format == 'json':
                 formatted_data = self.formatter.format_json(raw_data, rpc=rpc, meta=meta)
-                output_str = json.dumps(formatted_data, indent=2)
+                output_str = self._dump_json(formatted_data)
             elif self.format == 'xml':
-                formatted_data = self.formatter.format_xml(raw_data, rpc=rpc, meta=meta)
+                formatted_data = self.formatter.format_xml(raw_data, rpc=rpc, meta=meta, pretty=self._pretty)
                 output_str = formatted_data
         elif self.format == 'text':
             formatted_data = self.formatter.format_text(raw_data)
@@ -110,10 +119,37 @@ class OutputHandler:
         else:
             output_str = str(message)
 
-        self.stream.write(output_str + '\n')
-        self.stream.flush()
+        self._emit_output(output_str)
+
+    def _dump_json(self, payload) -> str:
+        """Serializes JSON prettified for CLI streams (stdout/stderr) and compact for file/syslog sinks."""
+        if self._pretty:
+            return json.dumps(payload, indent=2)
+        return json.dumps(payload, separators=(',', ':'))
+
+    def _emit_output(self, output_str: str) -> None:
+        """Writes formatted output string to the configured stream or syslog handler."""
+        if self.file_type == OutputType.SYSLOG and self._syslog_handler is not None:
+            record = logging.LogRecord(
+                name=f"netmgmt.output.{self.name}",
+                level=logging.INFO,
+                pathname="",
+                lineno=0,
+                msg=output_str,
+                args=(),
+                exc_info=None,
+            )
+            self._syslog_handler.emit(record)
+            return
+        if self.stream is not None:
+            self.stream.write(output_str + '\n')
+            self.stream.flush()
     
     def close(self):
-        """Safely closes file handles if they aren't standard system streams"""
-        if self.stream not in (sys.stdout, sys.stderr):
+        """Safely closes file handles and syslog handlers if they aren't standard system streams"""
+        if self._syslog_handler is not None:
+            self._syslog_handler.close()
+            self._syslog_handler = None
+        self._pretty = self.file_type in (OutputType.STDOUT, OutputType.STDERR)
+        if self.stream is not None and self.stream not in (sys.stdout, sys.stderr):
             self.stream.close()
