@@ -10,9 +10,3 @@ targets:
           config: "tests/fixtures/netconf_edit_desc.xml"
           default_operation: "merge"
           error_option: "stop-on-error"
-
-outputs:
-  default_output:
-    output-type: stdout
-    format: json
-

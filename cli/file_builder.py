@@ -237,7 +237,30 @@ class FileConfigBuilder(ConfigBuilder):
 
         session_device_ids: List[Optional[str]] = []
         resolved_target_list: List[str] = []
+        session_outputs: List[Tuple[str, ...]] = []
         subs_catalog = d.get('subscriptions', {}) if isinstance(d.get('subscriptions'), dict) else {}
+
+        # Pre-check CLI output override & build output catalog so per-target `outputs:`/`output:` tags can be validated
+        cli_output_explicit = self.cli_overrides is not None and any(
+            self._cli_explicit(k)
+            for k in ('output_type', 'output_format', 'output_file', 'output_syslog_host', 'output_syslog_port')
+        )
+        merged_outputs: Dict[str, Any] = {}
+        for src in (
+            gs.get('outputs') if 'outputs' in gs else gs.get('output'),
+            gs_global.get('outputs') if 'outputs' in gs_global else gs_global.get('output'),
+            d.get('outputs') if 'outputs' in d else d.get('output'),
+            global_cfg.get('outputs') if 'outputs' in global_cfg else global_cfg.get('output'),
+        ):
+            if isinstance(src, dict):
+                merged_outputs.update(src)
+        output_group = merged_outputs if merged_outputs else None
+
+        output_catalog_names = (
+            set(output_group.keys())
+            if isinstance(output_group, dict)
+            else set()
+        )
 
         # targets in YAML
         for target_key, tgt_info in targets.items():
@@ -246,6 +269,29 @@ class FileConfigBuilder(ConfigBuilder):
             ref_device_id: Optional[str] = tgt_info.get('device_id')
             if not ref_device_id and device_registry.has_device(str(target_key)):
                 ref_device_id = str(target_key)
+
+            raw_tgt_outputs = tgt_info.get('outputs') if 'outputs' in tgt_info else tgt_info.get('output')
+            if raw_tgt_outputs is not None:
+                if isinstance(raw_tgt_outputs, str):
+                    tgt_out_list = [raw_tgt_outputs.strip()] if raw_tgt_outputs.strip() else []
+                elif isinstance(raw_tgt_outputs, (list, tuple)):
+                    tgt_out_list = [str(o).strip() for o in raw_tgt_outputs if o is not None and str(o).strip()]
+                else:
+                    raise FileConfigError(
+                        f"Target '{target_key}' field 'outputs' must be a tag name or list of tag names."
+                    )
+                if not tgt_out_list:
+                    raise FileConfigError(f"Target '{target_key}' field 'outputs' cannot be empty.")
+                if not cli_output_explicit:
+                    missing = [o for o in tgt_out_list if o not in output_catalog_names]
+                    if missing:
+                        raise FileConfigError(
+                            f"Target '{target_key}' references unknown output tag(s) {missing}. "
+                            f"Available outputs: {sorted(output_catalog_names)}"
+                        )
+                t_output_names: Tuple[str, ...] = tuple(tgt_out_list)
+            else:
+                t_output_names = ()
 
             reg_ep = device_registry.get_device(ref_device_id) if ref_device_id else None
             resolved_target = tgt_info.get('target') or (reg_ep.target if reg_ep else str(target_key))
@@ -370,6 +416,7 @@ class FileConfigBuilder(ConfigBuilder):
                 sessions.append(session)
                 session_device_ids.append(ref_device_id)
                 resolved_target_list.append(str(resolved_target))
+                session_outputs.append(t_output_names)
                 continue
 
             # Deprecate legacy top-level target fields
@@ -437,6 +484,7 @@ class FileConfigBuilder(ConfigBuilder):
                     sessions.append(session)
                     session_device_ids.append(ref_device_id)
                     resolved_target_list.append(str(resolved_target))
+                    session_outputs.append(t_output_names)
                 continue
 
             elif is_get:
@@ -525,14 +573,10 @@ class FileConfigBuilder(ConfigBuilder):
             sessions.append(session)
             session_device_ids.append(ref_device_id)
             resolved_target_list.append(str(resolved_target))
+            session_outputs.append(t_output_names)
 
         # Parsing outputs: CLI explicit overrides > protocol YAML > global_settings > default STDOUT/JSON
         outputs: List[OutputConfig] = []
-        cli_output_explicit = self.cli_overrides is not None and any(
-            self._cli_explicit(k)
-            for k in ('output_type', 'output_format', 'output_file', 'output_syslog_host', 'output_syslog_port')
-        )
-        output_group = d.get('outputs') if 'outputs' in d else gs.get('outputs')
         if cli_output_explicit:
             raw_type = getattr(self.cli_overrides, 'output_type', 'stdout') or 'stdout'
             raw_fmt = getattr(self.cli_overrides, 'output_format', 'json') or 'json'
@@ -580,6 +624,11 @@ class FileConfigBuilder(ConfigBuilder):
                     syslog_host=og_item.get('syslog_host'),
                     syslog_port=og_item.get('syslog_port'),
                 ))
+            if not outputs:
+                outputs.append(OutputConfig(
+                    format=OutputFormat.JSON,
+                    output_type=OutputType.STDOUT,
+                ))
 
         requests = [
             session_to_execution_request(sess, device_id=dev_id, validate_only=global_validate_only)
@@ -600,5 +649,6 @@ class FileConfigBuilder(ConfigBuilder):
             stats_format=str(self._cli_val('stats_format', _pick_global('stats_format', 'table')) or 'table'),
             stats_file=self._cli_val('stats_file', _pick_global('stats_file', None)),
             validate_only=global_validate_only,
+            session_outputs=[] if cli_output_explicit else session_outputs,
         )
 

@@ -229,6 +229,7 @@ targets:
   leaf1_alias:
     device_id: leaf1
     password: tgt_pass
+    output: syslog_sink
     schema:
       validate: true
     operations:
@@ -260,6 +261,7 @@ targets:
         assert parsed.log_level == "ERROR"
         assert parsed.outputs[0].output_type == OutputType.SYSLOG
         assert parsed.outputs[0].syslog_host == "10.9.9.9"
+        assert parsed.session_outputs == [("syslog_sink",)]
         assert parsed.targets == ["10.0.0.10:57401"]
 
     def test_global_config_devices_with_cli_device_id(self, tmp_path):
@@ -525,4 +527,437 @@ class TestCLIHelpOrderingAndDevicePlacement:
             "--filter", "/interfaces",
         ])
         assert parsed.sessions[0].operation.protocol_options.device == "junos"
+
+
+class TestPerTargetOutputRouting:
+    def test_yaml_target_output_tag_selection_and_unary_routing(self, tmp_path):
+        from application.dto import ExecutionResultDTO, StepResultDTO
+        from cli.runner import CLIApplicationRunner
+        from specs.gnmi import gnmi_pb2
+
+        sink_a_path = tmp_path / "sink_a.json"
+        sink_b_path = tmp_path / "sink_b.json"
+        unused_path = tmp_path / "unused.json"
+        cfg_file = tmp_path / "routed_unary.yaml"
+        cfg_file.write_text(
+            "\n".join([
+                "outputs:",
+                "  sink_a:",
+                "    output-type: file",
+                f"    path: {sink_a_path}",
+                "    format: json",
+                "  sink_b:",
+                "    output-type: file",
+                f"    path: {sink_b_path}",
+                "    format: json",
+                "  unused_sink:",
+                "    output-type: file",
+                f"    path: {unused_path}",
+                "    format: json",
+                "targets:",
+                "  router_a:",
+                "    host: 10.0.0.1",
+                "    port: 57400",
+                "    outputs:",
+                "      - sink_a",
+                "    operations:",
+                "      - get:",
+                "          paths: [/system]",
+                "  router_b:",
+                "    host: 10.0.0.2",
+                "    port: 57400",
+                "    output: sink_b",
+                "    operations:",
+                "      - get:",
+                "          paths: [/interfaces]",
+            ]),
+            encoding="utf-8",
+        )
+
+        parsed = FileConfigBuilder(str(cfg_file), protocol="gnmi").build()
+        assert parsed.session_outputs == [("sink_a",), ("sink_b",)]
+
+        resp_a = gnmi_pb2.GetResponse(
+            notification=[
+                gnmi_pb2.Notification(
+                    timestamp=1,
+                    update=[
+                        gnmi_pb2.Update(
+                            path=gnmi_pb2.Path(elem=[gnmi_pb2.PathElem(name="node")]),
+                            val=gnmi_pb2.TypedValue(string_val="VALUE_FROM_A"),
+                        )
+                    ],
+                )
+            ]
+        )
+        resp_b = gnmi_pb2.GetResponse(
+            notification=[
+                gnmi_pb2.Notification(
+                    timestamp=2,
+                    update=[
+                        gnmi_pb2.Update(
+                            path=gnmi_pb2.Path(elem=[gnmi_pb2.PathElem(name="node")]),
+                            val=gnmi_pb2.TypedValue(string_val="VALUE_FROM_B"),
+                        )
+                    ],
+                )
+            ]
+        )
+        fake_results = [
+            ExecutionResultDTO(
+                target="10.0.0.1:57400",
+                protocol="gnmi",
+                success=True,
+                results=[StepResultDTO(op_type="get", success=True, data=resp_a)],
+            ),
+            ExecutionResultDTO(
+                target="10.0.0.2:57400",
+                protocol="gnmi",
+                success=True,
+                results=[StepResultDTO(op_type="get", success=True, data=resp_b)],
+            ),
+        ]
+
+        with patch("cli.runner.DeviceOperationService.execute_batch", return_value=fake_results):
+            results = CLIApplicationRunner.execute(parsed)
+
+        assert len(results) == 2
+        assert sink_a_path.exists()
+        assert sink_b_path.exists()
+        assert not unused_path.exists(), "Unreferenced file output must not be opened or created"
+        a_text = sink_a_path.read_text(encoding="utf-8")
+        b_text = sink_b_path.read_text(encoding="utf-8")
+        assert "VALUE_FROM_A" in a_text and "VALUE_FROM_B" not in a_text
+        assert "VALUE_FROM_B" in b_text and "VALUE_FROM_A" not in b_text
+
+    def test_yaml_target_output_tag_selection_streaming_routing(self, tmp_path):
+        from cli.runner import CLIApplicationRunner, CLIStreamRunner
+
+        sink_a_path = tmp_path / "stream_a.json"
+        sink_b_path = tmp_path / "stream_b.json"
+        cfg_file = tmp_path / "routed_stream.yaml"
+        cfg_file.write_text(
+            "\n".join([
+                "outputs:",
+                "  sink_a:",
+                "    output-type: file",
+                f"    path: {sink_a_path}",
+                "    format: json",
+                "  sink_b:",
+                "    output-type: file",
+                f"    path: {sink_b_path}",
+                "    format: json",
+                "subscriptions:",
+                "  iface_sub:",
+                "    paths: [/interfaces]",
+                "targets:",
+                "  router_a:",
+                "    host: 10.0.0.1",
+                "    port: 57400",
+                "    outputs: [sink_a]",
+                "    subscriptions: [iface_sub]",
+                "  router_b:",
+                "    host: 10.0.0.1",
+                "    port: 57400",
+                "    output: sink_b",
+                "    subscriptions: [iface_sub]",
+            ]),
+            encoding="utf-8",
+        )
+
+        parsed = FileConfigBuilder(str(cfg_file), protocol="gnmi").build()
+        assert parsed.session_outputs == [("sink_a",), ("sink_b",)]
+
+        mock_sub_svc = MagicMock()
+        mock_sub_svc.is_poll_subscription.return_value = False
+        mock_sub_svc.has_active_threads.return_value = False
+
+        counter = {"idx": 0}
+
+        def fake_start(request, shared_queue=None):
+            counter["idx"] += 1
+            sid = f"sub_{counter['idx']}"
+            shared_queue.put({
+                "session_id": sid,
+                "target": request.adhoc_endpoint.target,
+                "protocol": "gnmi",
+                "data": {"stream_idx": counter["idx"]},
+            })
+            return sid
+
+        mock_sub_svc.start_subscription.side_effect = fake_start
+
+        with patch(
+            "cli.runner.CLIStreamRunner",
+            side_effect=lambda **kw: CLIStreamRunner(subscription_service=mock_sub_svc, **kw),
+        ):
+            results = CLIApplicationRunner.execute(parsed)
+
+        assert results == []
+        a_text = sink_a_path.read_text(encoding="utf-8")
+        b_text = sink_b_path.read_text(encoding="utf-8")
+        assert "'stream_idx': 1" in a_text and "'stream_idx': 2" not in a_text
+        assert "'stream_idx': 2" in b_text and "'stream_idx': 1" not in b_text
+
+    def test_yaml_target_unknown_or_empty_output_tag_raises(self, tmp_path):
+        unknown_cfg = tmp_path / "unknown_tag.yaml"
+        unknown_cfg.write_text(
+            "\n".join([
+                "outputs:",
+                "  sink_a:",
+                "    output-type: stdout",
+                "targets:",
+                "  r1:",
+                "    host: 10.0.0.1",
+                "    outputs: [does_not_exist]",
+                "    operations:",
+                "      - capability: {}",
+            ]),
+            encoding="utf-8",
+        )
+        with pytest.raises(FileConfigError, match="unknown output tag.*does_not_exist"):
+            FileConfigBuilder(str(unknown_cfg), protocol="gnmi").build()
+
+        empty_cfg = tmp_path / "empty_tags.yaml"
+        empty_cfg.write_text(
+            "\n".join([
+                "outputs:",
+                "  sink_a:",
+                "    output-type: stdout",
+                "targets:",
+                "  r1:",
+                "    host: 10.0.0.1",
+                "    outputs: []",
+                "    operations:",
+                "      - capability: {}",
+            ]),
+            encoding="utf-8",
+        )
+        with pytest.raises(FileConfigError, match="cannot be empty"):
+            FileConfigBuilder(str(empty_cfg), protocol="gnmi").build()
+
+    def test_cli_output_flag_overrides_yaml_per_target_output_routing(self, tmp_path):
+        cfg_file = tmp_path / "override.yaml"
+        cfg_file.write_text(
+            "\n".join([
+                "outputs:",
+                "  sink_a:",
+                "    output-type: file",
+                f"    path: {tmp_path / 'a.json'}",
+                "targets:",
+                "  r1:",
+                "    host: 10.0.0.1",
+                "    outputs: [sink_a]",
+                "    operations:",
+                "      - capability: {}",
+            ]),
+            encoding="utf-8",
+        )
+        parsed = parse_args(["--output-type", "stderr", "gnmi", "-c", str(cfg_file)])
+        assert parsed.session_outputs == []
+        assert len(parsed.outputs) == 1
+        assert parsed.outputs[0].output_type == OutputType.STDERR
+
+    def test_untagged_yaml_target_defaults_to_stdout_json_without_broadcast(self, tmp_path, capsys):
+        from application.dto import ExecutionResultDTO, StepResultDTO
+        from cli.runner import CLIApplicationRunner
+        from specs.gnmi import gnmi_pb2
+
+        sink_a_path = tmp_path / "sink_a.json"
+        cfg_file = tmp_path / "mixed_routing.yaml"
+        cfg_file.write_text(
+            "\n".join([
+                "outputs:",
+                "  sink_a:",
+                "    output-type: file",
+                f"    path: {sink_a_path}",
+                "    format: json",
+                "targets:",
+                "  router_a:",
+                "    host: 10.0.0.1",
+                "    port: 57400",
+                "    output: sink_a",
+                "    operations:",
+                "      - get:",
+                "          paths: [/system]",
+                "  router_b:",
+                "    host: 10.0.0.2",
+                "    port: 57400",
+                "    operations:",
+                "      - get:",
+                "          paths: [/interfaces]",
+            ]),
+            encoding="utf-8",
+        )
+
+        parsed = FileConfigBuilder(str(cfg_file), protocol="gnmi").build()
+        assert parsed.session_outputs == [("sink_a",), ()]
+
+        resp_a = gnmi_pb2.GetResponse(
+            notification=[
+                gnmi_pb2.Notification(
+                    timestamp=1,
+                    update=[
+                        gnmi_pb2.Update(
+                            path=gnmi_pb2.Path(elem=[gnmi_pb2.PathElem(name="node")]),
+                            val=gnmi_pb2.TypedValue(string_val="ONLY_FILE_A"),
+                        )
+                    ],
+                )
+            ]
+        )
+        resp_b = gnmi_pb2.GetResponse(
+            notification=[
+                gnmi_pb2.Notification(
+                    timestamp=2,
+                    update=[
+                        gnmi_pb2.Update(
+                            path=gnmi_pb2.Path(elem=[gnmi_pb2.PathElem(name="node")]),
+                            val=gnmi_pb2.TypedValue(string_val="ONLY_STDOUT_B"),
+                        )
+                    ],
+                )
+            ]
+        )
+        fake_results = [
+            ExecutionResultDTO(
+                target="10.0.0.1:57400",
+                protocol="gnmi",
+                success=True,
+                results=[StepResultDTO(op_type="get", success=True, data=resp_a)],
+            ),
+            ExecutionResultDTO(
+                target="10.0.0.2:57400",
+                protocol="gnmi",
+                success=True,
+                results=[StepResultDTO(op_type="get", success=True, data=resp_b)],
+            ),
+        ]
+
+        with patch("cli.runner.DeviceOperationService.execute_batch", return_value=fake_results):
+            CLIApplicationRunner.execute(parsed)
+
+        captured_out = capsys.readouterr().out
+        a_text = sink_a_path.read_text(encoding="utf-8")
+        assert "ONLY_FILE_A" in a_text and "ONLY_STDOUT_B" not in a_text
+        assert "ONLY_STDOUT_B" in captured_out and "ONLY_FILE_A" not in captured_out
+
+        # When outputs: defines a sink but zero targets select it, it must not be created
+        unselected_file = tmp_path / "never_created.json"
+        unselected_cfg = tmp_path / "all_untagged.yaml"
+        unselected_cfg.write_text(
+            "\n".join([
+                "outputs:",
+                "  unused_sink:",
+                "    output-type: file",
+                f"    path: {unselected_file}",
+                "    format: json",
+                "targets:",
+                "  router_c:",
+                "    host: 10.0.0.3",
+                "    port: 57400",
+                "    operations:",
+                "      - get:",
+                "          paths: [/system]",
+            ]),
+            encoding="utf-8",
+        )
+        parsed_unselected = FileConfigBuilder(str(unselected_cfg), protocol="gnmi").build()
+        assert parsed_unselected.session_outputs == [()]
+        with patch("cli.runner.DeviceOperationService.execute_batch", return_value=[fake_results[1]]):
+            CLIApplicationRunner.execute(parsed_unselected)
+        assert not unselected_file.exists()
+
+    def test_protocol_yaml_outputs_overwrite_matching_global_config_tags(self, tmp_path):
+        g_file = tmp_path / "global.yaml"
+        g_file.write_text(
+            "\n".join([
+                "outputs:",
+                "  shared_sink:",
+                "    output-type: file",
+                f"    path: {tmp_path / 'global.json'}",
+                "    format: json",
+                "  global_only:",
+                "    output-type: syslog",
+                "    syslog_host: 10.9.9.9",
+                "    syslog_port: 514",
+                "    format: json",
+            ]),
+            encoding="utf-8",
+        )
+        p_file = tmp_path / "proto.yaml"
+        p_file.write_text(
+            "\n".join([
+                "protocol: gnmi",
+                "outputs:",
+                "  shared_sink:",
+                "    output-type: file",
+                f"    path: {tmp_path / 'proto.json'}",
+                "    format: json",
+                "targets:",
+                "  r1:",
+                "    host: 10.0.0.1",
+                "    port: 57400",
+                "    output: shared_sink",
+                "    operations:",
+                "      - capability: {}",
+                "  r2:",
+                "    host: 10.0.0.2",
+                "    port: 57400",
+                "    output: global_only",
+                "    operations:",
+                "      - capability: {}",
+            ]),
+            encoding="utf-8",
+        )
+
+        parsed = parse_args(["-g", str(g_file), "gnmi", "-c", str(p_file)])
+        assert parsed.session_outputs == [("shared_sink",), ("global_only",)]
+        by_name = {o.name: o for o in parsed.outputs}
+        assert by_name["shared_sink"].path == str(tmp_path / "proto.json")
+        assert by_name["global_only"].output_type == OutputType.SYSLOG
+        assert by_name["global_only"].syslog_host == "10.9.9.9"
+
+    def test_adhoc_cli_with_global_config_outputs_and_defaults(self, tmp_path):
+        g_with_out = tmp_path / "global_with_out.yaml"
+        g_with_out.write_text(
+            "\n".join([
+                "outputs:",
+                "  g_file:",
+                "    output-type: file",
+                f"    path: {tmp_path / 'adhoc.json'}",
+                "    format: text",
+            ]),
+            encoding="utf-8",
+        )
+        parsed_with = parse_args([
+            "-g", str(g_with_out),
+            "gnmi", "capability",
+            "-t", "10.0.0.1:57400",
+        ])
+        assert parsed_with.session_outputs == []
+        assert len(parsed_with.outputs) == 1
+        assert parsed_with.outputs[0].output_type == OutputType.FILE
+        assert parsed_with.outputs[0].path == str(tmp_path / "adhoc.json")
+        assert parsed_with.outputs[0].format == OutputFormat.TEXT
+
+        g_no_out = tmp_path / "global_no_out.yaml"
+        g_no_out.write_text("global:\n  insecure: true\n", encoding="utf-8")
+        parsed_default = parse_args([
+            "-g", str(g_no_out),
+            "gnmi", "capability",
+            "-t", "10.0.0.1:57400",
+        ])
+        assert len(parsed_default.outputs) == 1
+        assert parsed_default.outputs[0].output_type == OutputType.STDOUT
+        assert parsed_default.outputs[0].format == OutputFormat.JSON
+
+        parsed_override = parse_args([
+            "-g", str(g_with_out),
+            "--output-type", "stderr",
+            "gnmi", "capability",
+            "-t", "10.0.0.1:57400",
+        ])
+        assert len(parsed_override.outputs) == 1
+        assert parsed_override.outputs[0].output_type == OutputType.STDERR
 

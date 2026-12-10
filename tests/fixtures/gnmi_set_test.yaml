@@ -9,8 +9,3 @@ targets:
       - set:
           update:
             - "openconfig:/interfaces/interface[name=mgmt0]/config/description:::string:::YAML-Set-Test"
-
-outputs:
-  default_output:
-    output-type: stdout
-    format: json

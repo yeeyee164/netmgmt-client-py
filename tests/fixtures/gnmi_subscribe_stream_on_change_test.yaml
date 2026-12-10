@@ -16,8 +16,3 @@ targets:
     password: "NokiaSrl1!"
     subscriptions:
       - mgmt0_desc_on_change
-
-outputs:
-  default_output:
-    output-type: stdout
-    format: json

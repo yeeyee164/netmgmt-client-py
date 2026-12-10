@@ -5,7 +5,7 @@ Execution configuration domain models and base classes for the UI layer.
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import logging
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from config.model import OutputConfig, SessionConfig
 
@@ -42,6 +42,7 @@ class ParsedConfig:
     stats_format: str = "table"
     stats_file: Optional[str] = None
     validate_only: bool = False
+    session_outputs: List[Tuple[str, ...]] = field(default_factory=list)
 
     def __post_init__(self):
         if self.sessions and not self.requests:

@@ -180,16 +180,11 @@ targets:
       - get:
           path:
             - "openconfig:/interfaces/interface[name=mgmt0]/config/description"
-
-outputs:
-  default_output:
-    output-type: stdout
-    format: json
 ```
 
-### 3.2 Multi-Target Streaming Subscriptions
+### 3.2 Multi-Target Streaming Subscriptions & Per-Target Output Routing
 
-Stream metrics from multiple endpoints concurrently across named subscription profiles:
+Stream metrics from multiple endpoints concurrently across named subscription profiles, optionally routing each target to specific named sinks from `outputs:` via `outputs:` or `output:` (omitting `outputs:`/`output:` on a target defaults to `stdout` in `json` format):
 
 ```yaml
 protocol: "gnmi"
@@ -217,6 +212,7 @@ targets:
   172.20.20.2:57401:
     username: "admin"
     password: "NokiaSrl1!"
+    outputs: [file_sink, stdout_sink]
     subscriptions:
       - interface_counters
       - interface_status
@@ -224,6 +220,7 @@ targets:
   172.20.20.3:57401:
     username: "admin"
     password: "NokiaSrl1!"
+    output: file_sink
     subscriptions:
       - interface_counters
 
@@ -231,6 +228,9 @@ outputs:
   file_sink:
     output-type: file
     path: "/tmp/gnmi_telemetry.json"
+    format: json
+  stdout_sink:
+    output-type: stdout
     format: json
 ```
 

@@ -182,16 +182,11 @@ targets:
           source: "running"
           filter: '<interfaces xmlns="http://openconfig.net/yang/interfaces"><interface><name>mgmt0</name></interface></interfaces>'
           filter_type: "subtree"
-
-outputs:
-  default_output:
-    output-type: stdout
-    format: json
 ```
 
-### 3.2 RFC 5277 Event Notification Stream
+### 3.2 RFC 5277 Event Notification Stream & Per-Target Output Routing
 
-Subscribe to telemetry notifications via reusable top-level `subscriptions:` or inline `- subscribe:` inside `operations:`, and route events to a Syslog server:
+Subscribe to telemetry notifications via reusable top-level `subscriptions:` or inline `- subscribe:` inside `operations:`, and route a target's events to specific named tags from `outputs:` using `outputs:` / `output:` (omitting `outputs:`/`output:` on a target defaults to `stdout` in `json` format):
 
 ```yaml
 protocol: "netconf"
@@ -205,6 +200,7 @@ targets:
   172.20.20.2:830:
     username: "admin"
     password: "NokiaSrl1!"
+    output: syslog_sink
     operations:
       - subscribe:
           ref: "netconf_events"

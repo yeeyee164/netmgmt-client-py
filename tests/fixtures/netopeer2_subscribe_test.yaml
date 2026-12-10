@@ -14,9 +14,3 @@ targets:
     password: "root"
     subscriptions:
       - session_events
-
-outputs:
-  default_output:
-    output-type: stdout
-    format: json
-

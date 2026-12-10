@@ -677,10 +677,21 @@ class CLIConfigBuilder(ConfigBuilder):
             self._is_explicit(k)
             for k in ("output_type", "output_format", "output_file", "output_syslog_host", "output_syslog_port")
         )
-        g_outputs = self.global_settings.get("outputs")
-        if not has_cli_output and isinstance(g_outputs, dict) and g_outputs:
+        merged_g_outputs: Dict[str, Any] = {}
+        for src in (
+            self.global_settings.get("outputs")
+            if "outputs" in self.global_settings
+            else self.global_settings.get("output"),
+            self._global_block.get("outputs")
+            if "outputs" in self._global_block
+            else self._global_block.get("output"),
+        ):
+            if isinstance(src, dict):
+                merged_g_outputs.update(src)
+
+        if not has_cli_output and merged_g_outputs:
             outputs: List[OutputConfig] = []
-            for og_name, og_item in g_outputs.items():
+            for og_name, og_item in merged_g_outputs.items():
                 if not isinstance(og_item, dict):
                     continue
                 raw_type = og_item.get("output-type", og_item.get("output_type", "stdout"))

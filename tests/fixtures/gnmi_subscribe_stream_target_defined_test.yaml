@@ -17,8 +17,3 @@ targets:
     password: "NokiaSrl1!"
     subscriptions:
       - target_defined_sub
-
-outputs:
-  default_output:
-    output-type: stdout
-    format: json

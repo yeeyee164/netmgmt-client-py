@@ -32,6 +32,7 @@ subscriptions:
 
 targets:
   10.1.11.101:9339: # only one RPC per target
+    outputs: [log_file]
     protocol: "gnmi"
     subscriptions:
       - interfaces
