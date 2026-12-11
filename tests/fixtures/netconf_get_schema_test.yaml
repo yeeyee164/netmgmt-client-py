@@ -4,6 +4,7 @@ targets:
   172.20.20.2:830:
     username: "admin"
     password: "NokiaSrl1!"
+    outputs: [schema_file]
     operations:
       - get-schema:
           identifier: "openconfig-interfaces"
@@ -11,7 +12,7 @@ targets:
           format: "yang"
 
 outputs:
-  default_output:
+  schema_file:
     output-type: file
     path: "./tests/openconfig-interfaces.yang"
     format: text

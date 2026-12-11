@@ -9,7 +9,7 @@ import logging
 import queue
 import threading
 import time
-from typing import Any, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from application.devices import DeviceRegistryService
 from application.dto import (
@@ -23,9 +23,33 @@ from application.operations import DeviceOperationService
 from application.stats import StatsCollector, StatsService
 from application.subscriptions import SubscriptionService
 from cli.stats_formatter import write_cli_stats
+from config.model import OutputConfig, OutputFormat, OutputType
 from modules.output import OutputHandler
 
 logger = logging.getLogger(__name__)
+
+
+class _RoutedQueue:
+    """Queue proxy tagging emitted events with target-specific OutputHandlers."""
+
+    def __init__(self, inner: queue.Queue, routed_handlers: Sequence[OutputHandler]):
+        self._inner = inner
+        self._handlers = list(routed_handlers)
+
+    def put(self, item: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(item, dict):
+            item = dict(item)
+            item["_routed_handlers"] = self._handlers
+        return self._inner.put(item, *args, **kwargs)
+
+    def put_nowait(self, item: Any) -> Any:
+        if isinstance(item, dict):
+            item = dict(item)
+            item["_routed_handlers"] = self._handlers
+        return self._inner.put_nowait(item)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 class CLIStreamRunner:
@@ -54,10 +78,12 @@ class CLIStreamRunner:
         self,
         requests: Sequence[ExecutionRequestDTO],
         output_handlers: Optional[Sequence[OutputHandler]] = None,
+        request_handlers: Optional[Sequence[Sequence[OutputHandler]]] = None,
     ) -> List[str]:
         """
         Starts streaming subscriptions for the given requests and blocks until completion
-        or KeyboardInterrupt, routing received telemetry events to output_handlers.
+        or KeyboardInterrupt, routing received telemetry events to output_handlers
+        (or per-request `request_handlers` when specified).
         """
         self.stream_errors = []
         self.last_subscription_stats = []
@@ -67,13 +93,26 @@ class CLIStreamRunner:
             logger.error("[CLIStreamRunner] No valid subscription requests to start. Exiting.")
             return []
 
+        expanded_req_handlers: Optional[List[List[OutputHandler]]] = None
+        if request_handlers is not None and len(request_handlers) == len(requests):
+            expanded_req_handlers = []
+            for req, r_handlers in zip(requests, request_handlers):
+                repeat = max(getattr(req, "times", 1), 1)
+                for _ in range(repeat):
+                    expanded_req_handlers.append(list(r_handlers))
+
         logger.info(f"[CLIStreamRunner] Starting {len(expanded_requests)} concurrent streaming sessions...")
 
         sub_ids: List[str] = []
-        for req in expanded_requests:
+        for idx, req in enumerate(expanded_requests):
+            target_queue: Any = (
+                _RoutedQueue(self.data_queue, expanded_req_handlers[idx])
+                if expanded_req_handlers is not None
+                else self.data_queue
+            )
             sid = self.subscription_service.start_subscription(
                 request=req,
-                shared_queue=self.data_queue,
+                shared_queue=target_queue,
             )
             sub_ids.append(sid)
 
@@ -94,13 +133,15 @@ class CLIStreamRunner:
             while self.subscription_service.has_active_threads() or not self.data_queue.empty():
                 try:
                     message = self.data_queue.get(timeout=1.0)
+                    routed_handlers = message.pop("_routed_handlers", None) if isinstance(message, dict) else None
                     if message.get("error") is not None:
                         self.stream_errors.append(message)
                     logger.debug(
                         f"\n--- [Telemetry from Session: {message.get('session_id')} | "
                         f"Target: {message.get('target')}] ---"
                     )
-                    for handler in handlers:
+                    target_handlers = routed_handlers if routed_handlers is not None else handlers
+                    for handler in target_handlers:
                         handler.write(message)
                     self.data_queue.task_done()
                 except queue.Empty:
@@ -189,14 +230,20 @@ class CLIApplicationRunner:
     def write_results(
         results: Sequence[ExecutionResultDTO],
         output_handlers: Optional[Sequence[OutputHandler]] = None,
+        result_handlers: Optional[Sequence[Sequence[OutputHandler]]] = None,
     ) -> None:
         """
         Formats and writes structured ExecutionResultDTOs to presentation OutputHandlers.
         Owns CLI/file output routing exclusively in the presentation layer (ADR-002).
         """
-        if not output_handlers or not results:
+        if not results or (not output_handlers and not result_handlers):
             return
-        for res in results:
+        for idx, res in enumerate(results):
+            target_handlers = (
+                result_handlers[idx]
+                if result_handlers is not None and idx < len(result_handlers)
+                else (output_handlers or ())
+            )
             for step in res.results:
                 if step.op_type == "error" and not step.success:
                     continue
@@ -210,7 +257,7 @@ class CLIApplicationRunner:
                     item["op_id"] = step.op_id
                 if not step.success and step.error:
                     item["error"] = step.error
-                for handler in output_handlers:
+                for handler in target_handlers:
                     handler.write(item)
 
     @staticmethod
@@ -220,13 +267,42 @@ class CLIApplicationRunner:
         """
         from cli.adapters import session_to_execution_request
 
-        handlers: List[OutputHandler] = [
-            OutputHandler(out_cfg) for out_cfg in getattr(cfg, "outputs", [])
-        ]
-
+        output_cfgs = list(getattr(cfg, "outputs", []) or [])
         requests: List[ExecutionRequestDTO] = list(getattr(cfg, "requests", []) or [])
         if not requests and getattr(cfg, "sessions", None):
             requests = [session_to_execution_request(s) for s in cfg.sessions]
+
+        session_outputs: List[Tuple[str, ...]] = list(getattr(cfg, "session_outputs", []) or [])
+        has_per_request_routing = bool(session_outputs) and len(session_outputs) == len(requests)
+
+        if has_per_request_routing:
+            referenced_names = {name for names in session_outputs for name in names}
+            has_unscoped = any(not names for names in session_outputs)
+            handlers_by_name: Dict[str, OutputHandler] = {}
+            all_handlers: List[OutputHandler] = []
+            for out_cfg in output_cfgs:
+                if out_cfg.name in referenced_names:
+                    h = OutputHandler(out_cfg)
+                    handlers_by_name[out_cfg.name] = h
+                    all_handlers.append(h)
+
+            default_handler: Optional[OutputHandler] = None
+            if has_unscoped:
+                default_handler = OutputHandler(
+                    OutputConfig(format=OutputFormat.JSON, output_type=OutputType.STDOUT)
+                )
+                all_handlers.append(default_handler)
+
+            def _resolve_handlers(names: Tuple[str, ...]) -> List[OutputHandler]:
+                if not names:
+                    return [default_handler] if default_handler is not None else []
+                return [handlers_by_name[n] for n in names if n in handlers_by_name]
+
+            req_handlers_all: List[List[OutputHandler]] = [_resolve_handlers(names) for names in session_outputs]
+            handlers = all_handlers
+        else:
+            handlers = [OutputHandler(out_cfg) for out_cfg in output_cfgs]
+            req_handlers_all = [handlers for _ in requests]
 
         device_registry: Optional[DeviceRegistryService] = getattr(cfg, "device_registry", None)
         stats_enabled = bool(getattr(cfg, "stats", False))
@@ -234,31 +310,58 @@ class CLIApplicationRunner:
         stats_file = getattr(cfg, "stats_file", None)
         collector = StatsCollector() if (stats_enabled or stats_file) else None
 
-        unary_requests = [r for r in requests if CLIApplicationRunner.is_unary_request(r)]
-        stream_requests = [r for r in requests if CLIApplicationRunner.is_stream_request(r)]
+        unary_pairs = [
+            (r, h_list)
+            for r, h_list in zip(requests, req_handlers_all)
+            if CLIApplicationRunner.is_unary_request(r)
+        ]
+        stream_pairs = [
+            (r, h_list)
+            for r, h_list in zip(requests, req_handlers_all)
+            if CLIApplicationRunner.is_stream_request(r)
+        ]
 
         results: List[ExecutionResultDTO] = []
         collected_stats: List[Any] = []
         try:
-            if unary_requests:
+            if unary_pairs:
+                unary_requests = [p[0] for p in unary_pairs]
+                expanded_unary_handlers: List[List[OutputHandler]] = []
+                for req, h_list in unary_pairs:
+                    repeat = max(getattr(req, "times", 1), 1)
+                    for _ in range(repeat):
+                        expanded_unary_handlers.append(h_list)
                 op_service = DeviceOperationService(
                     device_registry=device_registry,
                     stats_recorder=collector,
                 )
                 batch_results = op_service.execute_batch(requests=unary_requests)
-                CLIApplicationRunner.write_results(batch_results, handlers)
+                CLIApplicationRunner.write_results(
+                    batch_results,
+                    output_handlers=handlers,
+                    result_handlers=expanded_unary_handlers if has_per_request_routing else None,
+                )
                 results.extend(batch_results)
                 if collector is not None:
                     collected_stats.extend(r.stats for r in batch_results if r.stats is not None)
-            if stream_requests:
+            if stream_pairs:
+                stream_requests = [p[0] for p in stream_pairs]
+                stream_req_handlers = [p[1] for p in stream_pairs]
                 stream_runner = CLIStreamRunner(
                     device_registry=device_registry,
                     stats_collector=collector,
                 )
-                stream_runner.run(
-                    requests=stream_requests,
-                    output_handlers=handlers,
-                )
+                if has_per_request_routing:
+                    stream_runner.run(
+                        requests=stream_requests,
+                        output_handlers=handlers,
+                        request_handlers=stream_req_handlers,
+                    )
+                else:
+                    stream_runner.run(
+                        requests=stream_requests,
+                        output_handlers=handlers,
+                    )
                 if collector is not None:
                     collected_stats.extend(stream_runner.last_subscription_stats)
                 for err_msg in getattr(stream_runner, "stream_errors", []):

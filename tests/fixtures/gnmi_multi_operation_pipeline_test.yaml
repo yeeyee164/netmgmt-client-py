@@ -33,9 +33,3 @@ targets:
       - get:
           path:
             - "openconfig:/interfaces/interface[name=mgmt0]/config/description"
-
-outputs:
-  default_output:
-    output-type: stdout
-    format: json
-

@@ -18,8 +18,3 @@ targets:
     password: "NokiaSrl1!"
     subscriptions:
       - system_and_mgmt0_sample
-
-outputs:
-  default_output:
-    output-type: stdout
-    format: json

@@ -16,9 +16,3 @@ targets:
     password: "NokiaSrl1!"
     subscriptions:
       - system_and_interfaces_poll
-
-outputs:
-  default_output:
-    output-type: stdout
-    format: json
-

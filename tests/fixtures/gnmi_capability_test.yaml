@@ -7,8 +7,3 @@ targets:
     password: "NokiaSrl1!"
     operations:
       - capability: {}
-
-outputs:
-  default_output:
-    output-type: stdout
-    format: json

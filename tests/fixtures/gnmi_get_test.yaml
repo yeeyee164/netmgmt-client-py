@@ -5,6 +5,7 @@ targets:
   172.20.20.2:57401:
     username: "admin"
     password: "NokiaSrl1!"
+    outputs: [file_output]
     operations:
       - get:
           path:
@@ -12,7 +13,7 @@ targets:
             - "openconfig:/interfaces/interface[name=mgmt0]/state/oper-status"
 
 outputs:
-  default_output:
+  file_output:
     output-type: file
     path: ./tests/gnmi_get_test_res.json
     format: json

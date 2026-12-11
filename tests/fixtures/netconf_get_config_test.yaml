@@ -9,9 +9,3 @@ targets:
           source: "running"
           filter: "<interfaces xmlns=\"http://openconfig.net/yang/interfaces\"><interface><name>mgmt0</name><config/></interface></interfaces>"
           filter_type: "subtree"
-
-outputs:
-  default_output:
-    output-type: stdout
-    format: json
-

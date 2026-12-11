@@ -20,8 +20,3 @@ targets:
           target: "candidate"
           config: "tests/fixtures/netconf_delete_desc.xml"
           commit: true
-
-outputs:
-  default_output:
-    output-type: stdout
-    format: json
