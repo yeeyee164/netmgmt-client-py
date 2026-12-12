@@ -104,8 +104,12 @@ class APISettings:
     cors_origins: tuple[str, ...] = (
         "http://localhost:3000",
         "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
     )
     admin_owners: tuple[str, ...] = ()
+    serve_frontend_dist: bool = True
+    frontend_dist_dir: Optional[str] = None
 
     def validate_startup(self) -> None:
         """Validates production security and single-process deployment invariants at startup."""
@@ -146,8 +150,17 @@ class APISettings:
             device_seed_file=os.getenv("NETMGMT_DEVICE_SEED_FILE") or None,
             cors_origins=_parse_csv(cors_raw)
             if cors_raw is not None
-            else ("http://localhost:3000", "http://127.0.0.1:3000"),
+            else (
+                "http://localhost:3000",
+                "http://127.0.0.1:3000",
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+            ),
             admin_owners=_parse_csv(os.getenv("NETMGMT_ADMIN_OWNERS")),
+            serve_frontend_dist=_parse_bool(
+                os.getenv("NETMGMT_SERVE_FRONTEND"), True
+            ),
+            frontend_dist_dir=os.getenv("NETMGMT_FRONTEND_DIST_DIR") or None,
         )
 
 

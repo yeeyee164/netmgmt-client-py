@@ -4,13 +4,15 @@ FastAPI application factory, lifespan management, health probes, and router wiri
 """
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Optional
 import uuid
 
 import anyio
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from api.deps import APISettings, build_services
 from api.exceptions import register_exception_handlers
@@ -32,6 +34,53 @@ _SERVICE_KEYS = (
     "subscription_service",
     "stats_service",
 )
+
+
+_API_RESERVED_PREFIXES = frozenset(
+    {"api", "healthz", "readyz", "docs", "redoc", "openapi.json"}
+)
+
+
+def _mount_frontend_spa(application: FastAPI, settings: APISettings) -> None:
+    """Optionally serves the compiled Vite SPA bundle (`frontend/dist`) if present."""
+    if not settings.serve_frontend_dist:
+        return
+
+    dist_dir = (
+        Path(settings.frontend_dist_dir).resolve()
+        if settings.frontend_dist_dir
+        else (Path(__file__).resolve().parent.parent / "frontend" / "dist").resolve()
+    )
+    index_file = dist_dir / "index.html"
+    if not index_file.is_file():
+        return
+
+    assets_dir = dist_dir / "assets"
+    if assets_dir.is_dir():
+        application.mount(
+            "/assets",
+            StaticFiles(directory=str(assets_dir)),
+            name="frontend-assets",
+        )
+
+    @application.get("/", include_in_schema=False)
+    async def serve_spa_root():
+        return FileResponse(index_file)
+
+    @application.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa_fallback(full_path: str):
+        clean_path = full_path.lstrip("/")
+        first = clean_path.split("/", 1)[0]
+        if first in _API_RESERVED_PREFIXES:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Not Found",
+            )
+        if clean_path:
+            candidate = (dist_dir / clean_path).resolve()
+            if candidate.is_relative_to(dist_dir) and candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(index_file)
 
 
 def _initialize_app_state(app: FastAPI, settings: APISettings) -> None:
@@ -131,6 +180,7 @@ def create_app(settings: Optional[APISettings] = None) -> FastAPI:
     application.include_router(subscriptions_router)
     application.include_router(schemas_router)
     application.include_router(stats_router)
+    _mount_frontend_spa(application, effective_settings)
 
     return application
 

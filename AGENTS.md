@@ -8,10 +8,11 @@
 2. **NETCONF** (RFC 6241, RFC 5277, RFC 6022 via `ncclient` over SSH/TLS).
 3. *(Planned)* **RESTCONF** (RFC 8040 over HTTPS).
 
-The engine supports three invocation surfaces:
+The engine supports four invocation surfaces:
 * **Nested CLI Subparsers:** `python client_main.py <protocol> <operation> [options]`
 * **Hierarchical YAML Pipelines:** `python client_main.py [gnmi|netconf] -c config.yaml` (supporting multi-target, multi-subscription, and multi-operation orchestration).
-* **FastAPI Web API:** `api/main.py` (`create_app()`), exposing REST and WebSocket endpoints over the Application Service Layer.
+* **FastAPI Web API:** `api/main.py` (`create_app()`), exposing REST, WebSocket, and optional built SPA endpoints over the Application Service Layer.
+* **NetMgmt Operations Workbench Web GUI (`frontend/`):** React 19 + TypeScript + Vite 6 + Tailwind CSS v4 single-page app served in dev via Vite proxy (`/api`, `/healthz`, `/readyz` -> FastAPI) or statically from `frontend/dist` by FastAPI.
 
 ---
 
@@ -22,8 +23,9 @@ This section provides a structured inventory of the codebase to help contributor
 | Path | Primary Exports / Components | Primary Role & Description |
 | :--- | :--- | :--- |
 | [`client_main.py`](client_main.py) | Entrypoint script | Universal CLI launcher; parses arguments, sets up logging, builds `ParsedConfig`, and dispatches via `CLIApplicationRunner` to the Application Service Layer. |
-| [`api/`](api/) | `create_app`, `APISettings`, `Principal`, routers (`routes/`), Pydantic schemas (`schemas/`), `adapters.py` | FastAPI presentation adapter. Exposes `/healthz`, `/readyz`, and `/api/v1/{devices,operations,sessions,subscriptions,schemas}` with API-key/Bearer auth, target/path security policy checks, and WebSocket subscription streaming. |
-| [`application/`](application/) | `DeviceOperationService`, `OperationRequestMapper`, `ExecutionResultMapper`, `SubscriptionService`, `FanoutQueue`, `DeviceRegistryService`, `SchemaCatalogService`, `DeviceSessionManager`, DTOs | Application Service Layer. Protocol-agnostic, presentation-decoupled service layer with explicit protocol declaration (`SupportedProtocol`). Maps caller intent (`ExecutionRequestDTO`) to domain configs (`operation_mapper.py`), coordinates unary/batch/in-session operations, returns structured `ExecutionResultDTO`s, and manages telemetry lifecycles (`subscription_queue.py`). |
+| [`api/`](api/) | `create_app`, `APISettings`, `Principal`, routers (`routes/`), Pydantic schemas (`schemas/`), `adapters.py` | FastAPI presentation adapter. Exposes `/healthz`, `/readyz`, `/api/v1/{devices,operations,sessions,subscriptions,schemas,stats}`, API-key/Bearer auth, target/path security policy checks, WebSocket subscription streaming, and optional static SPA serving (`NETMGMT_SERVE_FRONTEND`, `NETMGMT_FRONTEND_DIST_DIR`). |
+| [`application/`](application/) | `DeviceOperationService`, `OperationRequestMapper`, `ExecutionResultMapper`, `SubscriptionService`, `FanoutQueue`, `DeviceRegistryService`, `SchemaCatalogService`, `DeviceSessionManager`, `StatsService`, `StatsCollector`, DTOs | Application Service Layer. Protocol-agnostic, presentation-decoupled service layer with explicit protocol declaration (`SupportedProtocol`). Maps caller intent (`ExecutionRequestDTO`) to domain configs (`operation_mapper.py`), coordinates unary/batch/in-session operations, tracks execution/session/schema statistics, returns structured `ExecutionResultDTO`s, and manages telemetry lifecycles (`subscription_queue.py`). |
+| [`frontend/`](frontend/) | `OverviewPage`, `WorkbenchPage`, `SchemaExplorerPage`, `TelemetryStudioPage`, `ThemeProvider`, TanStack Query API hooks, `useSubscriptionStream` | NetMgmt Operations Workbench SPA (React 19 + TypeScript + Vite 6 + Tailwind CSS v4). Provides the 6-theme NOC shell, device inventory, RPC pipeline builder & YAML manifest exporter, YANG schema tree explorer/sandbox, and live WebSocket telemetry sparkline studio. |
 | [`cli/`](cli/) | `build_args`, `config_builder`, `CLIApplicationRunner`, `CLIStreamRunner`, `ParsedConfig`, `CLIConfigBuilder`, `FileConfigBuilder`, `parse_operation_item` (`operation_parser.py`) | CLI & YAML ingestion and presentation layer. Defines `argparse` nested subparsers, hierarchical YAML parser, `SessionConfig` ↔ `ExecutionRequestDTO` adapters, and CLI execution/streaming runners. |
 | [`config/`](config/) | `SessionConfig`, `OperationConfig`, `DeliveryPolicy`, `SchemaConfig`, `OutputConfig` | Domain configuration layer. Decouples session parameters into `ConnectionConfig`, `ExecutionConfig`, `OperationConfig`, and `SchemaConfig`. Defines protocol-neutral `DeliveryMode` (RFC 8641). |
 | [`config/protocol_options/`](config/protocol_options/) | `GnmiOptions`, `NetconfOptions` | Protocol-specific configuration structures (gNMI encodings/sample intervals; NETCONF datastores, locks, confirmed commits, RFC 5277 parameters). |
@@ -42,7 +44,7 @@ This section provides a structured inventory of the codebase to help contributor
 ## 3. Core Architecture & Data Flow
 
 ```text
-[ CLI Input / YAML Config ]                 [ FastAPI Web / WebSocket API ]
+[ CLI Input / YAML Config ]                 [ NetMgmt Operations Workbench (frontend/) ]
             │                                              │
             ▼                                              ▼
  [ cli/ (cmd.py, runner.py) ]                 [ api/ (routes/, adapters.py) ]
@@ -54,7 +56,8 @@ This section provides a structured inventory of the codebase to help contributor
      ├── SchemaCatalogService     ───────────────> Pre-flight schema validation & profile caching
      ├── DeviceSessionManager     ───────────────> Logical session leases & lock/commit tracking
      ├── DeviceOperationService   ───────────────> Orchestrates unary/batch requests; returns ExecutionResultDTO
-     └── SubscriptionService      ───────────────> Coordinates streaming sessions & bounded FanoutQueues
+     ├── SubscriptionService      ───────────────> Coordinates streaming sessions & bounded FanoutQueues
+     └── StatsService / Collector ───────────────> Aggregates RPC latency, sessions, schema & stream counters
                                │                                      │
                                │ (assembles domain SessionConfig)     │ (spawns SubscribeSession worker)
                                ▼                                      ▼
@@ -98,23 +101,33 @@ This section provides a structured inventory of the codebase to help contributor
 ## 4. Environment & Verification
 
 ### Prerequisites
-* Python 3.10+ (Python 3.10.12 tested)
+* Python 3.10+ (Python 3.10.12 tested; `/home/debianz/pyvenvs/py311venv` configured with Python 3.11)
+* Node.js 22+ & npm (for `frontend/` Workbench build and Vitest suite)
 * System C-libraries for SSH and XML manipulation (`libxml2-dev`, `libxslt1-dev`, `libffi-dev`)
 * System C-libraries for `libyang` (`libyang==5.0.0` in `requirements.txt`, `libpcre2` >= 10.21)
 
-### Virtual Environment & Dependencies
+### Virtual Environment, Server & Frontend Commands
 ```bash
-# Activate virtual environment (configured in local test env as /home/vbx/pyvenv3.10)
-source /home/vbx/pyvenv3.10/bin/activate
+# Activate virtual environment (or run commands directly from /home/debianz/pyvenvs/py311venv/bin/)
+source /home/debianz/pyvenvs/py311venv/bin/activate
 
 # Install / update all dependencies (core + FastAPI backend)
 pip install -r requirements.txt
 
 # Run unit tests (fast offline feedback)
-/home/vbx/pyvenv3.10/bin/python -m pytest tests/unit -q
+/home/debianz/pyvenvs/py311venv/bin/python -m pytest tests/unit -q
 
 # Run offline unit + composite tests (excluding live device tests)
-/home/vbx/pyvenv3.10/bin/python -m pytest -m "not live" tests/
+/home/debianz/pyvenvs/py311venv/bin/python -m pytest -m "not live" tests/
+
+# Run FastAPI backend server (requires single-worker execution; set NETMGMT_API_KEYS when NETMGMT_AUTH_ENABLED=true)
+NETMGMT_AUTH_ENABLED=true NETMGMT_API_KEYS=ops:dev-secret-key uvicorn api.main:app --host 127.0.0.1 --port 8000 --workers 1
+
+# Frontend Workbench (`frontend/`) setup, verification, and local dev server
+cd frontend && npm install
+cd frontend && npm test
+cd frontend && npx tsc --noEmit && npm run build
+cd frontend && npm run dev -- --host 127.0.0.1 --port 5173
 ```
 
 ### Testing Guidelines

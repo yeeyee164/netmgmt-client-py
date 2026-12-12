@@ -961,3 +961,94 @@ class TestPerTargetOutputRouting:
         assert len(parsed_override.outputs) == 1
         assert parsed_override.outputs[0].output_type == OutputType.STDERR
 
+    def test_workbench_exported_gnmi_and_netconf_yaml_manifests_parse_cleanly(self, tmp_path):
+        from config.operations import (
+            CapabilitiesOperation,
+            ChangeType,
+            EditConfigOperation,
+            GetOperation,
+            NetconfTransactionOperation,
+            SetOperation,
+            TransactionType,
+        )
+
+        gnmi_yaml = tmp_path / "workbench_gnmi.yaml"
+        gnmi_yaml.write_text(
+            "\n".join([
+                'protocol: "gnmi"',
+                "targets:",
+                "  172.20.20.2:57400:",
+                "    operations:",
+                "      - capability: {}",
+                "      - get:",
+                "          path:",
+                '            - "/interfaces/interface[name=ethernet-1/1]/state"',
+                '          type: "all"',
+                '          encoding: "json_ietf"',
+                "      - set:",
+                "          update:",
+                '            - "/interfaces/interface[name=ethernet-1/1]/config/description:::string:::Uplink-to-Core-01"',
+                "          replace:",
+                '            - "/interfaces/interface[name=ethernet-1/1]/config/mtu:::uint16:::9000"',
+                "          delete:",
+                '            - "/interfaces/interface[name=ethernet-1/1]/config/unused"',
+                '          encoding: "json_ietf"',
+            ]),
+            encoding="utf-8",
+        )
+        parsed_gnmi = FileConfigBuilder(str(gnmi_yaml)).build()
+        assert len(parsed_gnmi.sessions) == 1
+        gnmi_ops = parsed_gnmi.sessions[0].operations
+        assert isinstance(gnmi_ops[0], CapabilitiesOperation)
+        assert isinstance(gnmi_ops[1], GetOperation)
+        assert gnmi_ops[1].selector.paths == ("/interfaces/interface[name=ethernet-1/1]/state",)
+        assert isinstance(gnmi_ops[2], SetOperation)
+        assert [(c.operation, c.path, c.type, c.value) for c in gnmi_ops[2].changes] == [
+            (ChangeType.DELETE, "/interfaces/interface[name=ethernet-1/1]/config/unused", None, None),
+            (ChangeType.MERGE, "/interfaces/interface[name=ethernet-1/1]/config/description", "string", "Uplink-to-Core-01"),
+            (ChangeType.REPLACE, "/interfaces/interface[name=ethernet-1/1]/config/mtu", "uint16", "9000"),
+        ]
+
+        netconf_yaml = tmp_path / "workbench_netconf.yaml"
+        netconf_yaml.write_text(
+            "\n".join([
+                'protocol: "netconf"',
+                "targets:",
+                "  172.20.20.5:830:",
+                "    operations:",
+                "      - lock:",
+                '          target: "candidate"',
+                "      - edit-config:",
+                '          target: "candidate"',
+                '          default_operation: "merge"',
+                "          commit: false",
+                "          config: |",
+                '            <config><system xmlns="http://openconfig.net/yang/system"><config><hostname>ocnos-pe-01</hostname></config></system></config>',
+                "      - validate:",
+                '          source: "candidate"',
+                "      - commit:",
+                "          confirmed: true",
+                "          confirm_timeout: 60",
+                "      - unlock:",
+                '          target: "candidate"',
+            ]),
+            encoding="utf-8",
+        )
+        parsed_nc = FileConfigBuilder(str(netconf_yaml)).build()
+        assert len(parsed_nc.sessions) == 1
+        nc_ops = parsed_nc.sessions[0].operations
+        assert isinstance(nc_ops[0], NetconfTransactionOperation)
+        assert nc_ops[0].operation == TransactionType.LOCK
+        assert isinstance(nc_ops[1], EditConfigOperation)
+        assert nc_ops[1].protocol_options.commit is False
+        assert nc_ops[1].protocol_options.target_datastore == "candidate"
+        assert isinstance(nc_ops[2], NetconfTransactionOperation)
+        assert nc_ops[2].operation == TransactionType.VALIDATE
+        assert isinstance(nc_ops[3], NetconfTransactionOperation)
+        assert nc_ops[3].operation == TransactionType.COMMIT
+        assert nc_ops[3].confirmed is True
+        assert nc_ops[3].confirm_timeout == 60
+        assert isinstance(nc_ops[4], NetconfTransactionOperation)
+        assert nc_ops[4].operation == TransactionType.UNLOCK
+
+

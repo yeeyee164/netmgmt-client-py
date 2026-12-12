@@ -39,7 +39,17 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel \
  && pip install --no-cache-dir -r /tmp/requirements.txt
 
 
-# Stage 2: Runtime image
+# Stage 2: Build React/Vite frontend bundle
+FROM node:22-slim AS frontend-builder
+
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
+
+# Stage 3: Runtime image
 FROM python:3.10-slim-bookworm AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -73,8 +83,13 @@ WORKDIR /app
 # Copy application source tree
 COPY . /app
 
+# Copy compiled frontend static assets
+COPY --from=frontend-builder /frontend/dist /app/frontend/dist
+
 # Ensure entrypoint is executable
 RUN chmod +x /app/docker-entrypoint.sh
+
+EXPOSE 8000
 
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
 
