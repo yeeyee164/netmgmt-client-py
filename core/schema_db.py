@@ -585,6 +585,31 @@ class SchemaDB:
             )
             return [dict(row) for row in cursor.fetchall()]
 
+    def list_profiles(self) -> List[Dict[str, Any]]:
+        """Returns metadata and module counts for all cached schema profiles."""
+        with self._lock:
+            cursor = self._conn.cursor()
+            cursor.execute(
+                """
+                SELECT sp.profile_id, sp.content_id, sp.created_at, sp.updated_at,
+                       COUNT(pm.module_id) AS module_count
+                FROM schema_profiles sp
+                LEFT JOIN profile_modules pm ON sp.profile_id = pm.profile_id
+                GROUP BY sp.profile_id
+                ORDER BY sp.updated_at DESC, sp.profile_id ASC
+                """
+            )
+            return [
+                {
+                    "profile_id": row["profile_id"],
+                    "content_id": row["content_id"],
+                    "module_count": int(row["module_count"] or 0),
+                    "created_at": str(row["created_at"]) if row["created_at"] is not None else None,
+                    "updated_at": str(row["updated_at"]) if row["updated_at"] is not None else None,
+                }
+                for row in cursor.fetchall()
+            ]
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()

@@ -65,3 +65,63 @@ def test_model_catalog_gnmi_modeldata_resolution():
         catalog.build_profile_from_gnmi_models(unmapped, strict=True)
     assert "cannot be resolved" in str(exc_info.value)
 
+
+def test_schema_catalog_service_list_profiles_and_get_profile_tree(tmp_path):
+    from application.exceptions import ApplicationError
+    from application.schemas import SchemaCatalogService
+    from core.schema_manager import SchemaManager
+
+    SchemaManager.reset_instance()
+    try:
+        mgr = SchemaManager(global_cache_dir=tmp_path)
+        yang_src = """
+        module ex-if {
+          yang-version 1.1;
+          namespace "urn:example:if";
+          prefix exif;
+          container interfaces {
+            list interface {
+              key "name";
+              leaf name { type string; }
+              leaf mtu {
+                type uint16 { range "68..9500"; }
+                description "Interface MTU";
+              }
+              leaf oper-status {
+                config false;
+                type enumeration { enum UP; enum DOWN; }
+              }
+            }
+          }
+        }
+        """
+        mgr.load_module_str(yang_src, profile_id="lab-ex", name="ex-if")
+        svc = SchemaCatalogService(schema_manager=mgr)
+
+        profiles = svc.list_profiles()
+        assert any(p["profile_id"] == "lab-ex" and p["module_count"] >= 1 for p in profiles)
+
+        tree = svc.get_profile_tree("lab-ex", module_name="ex-if", max_depth=6)
+        assert tree["profile_id"] == "lab-ex"
+        assert tree["module_count"] == 1
+        assert len(tree["nodes"]) == 1
+        mod_node = tree["nodes"][0]
+        assert mod_node["name"] == "ex-if"
+        assert mod_node["kind"] == "module"
+
+        iface_list = mod_node["children"][0]["children"][0]
+        assert iface_list["kind"] == "list"
+        assert iface_list["keys"] == ["name"]
+        by_name = {ch["name"]: ch for ch in iface_list["children"]}
+        assert by_name["mtu"]["config"] is True
+        assert by_name["mtu"]["type"] == "uint16"
+        assert "68..9500" in (by_name["mtu"]["constraint"] or "")
+        assert by_name["oper-status"]["config"] is False
+        assert "UP | DOWN" in (by_name["oper-status"]["constraint"] or "")
+
+        with pytest.raises(ApplicationError) as err:
+            svc.get_profile_tree("nonexistent-profile")
+        assert err.value.error_code == "SCHEMA_PROFILE_NOT_FOUND"
+    finally:
+        SchemaManager.reset_instance()
+

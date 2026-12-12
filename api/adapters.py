@@ -35,7 +35,12 @@ from api.schemas.operations import (
     StepResultSchema,
     TelemetryPolicySchema,
 )
-from api.schemas.schemas import SchemaModuleSchema
+from api.schemas.schemas import (
+    SchemaModuleSchema,
+    SchemaProfileSummarySchema,
+    SchemaTreeNodeSchema,
+    SchemaTreeResponseSchema,
+)
 from api.schemas.sessions import (
     SessionExecutionRequestSchema,
     SessionInfoResponseSchema,
@@ -515,4 +520,44 @@ def to_schema_module_schema(mod: dict[str, Any]) -> SchemaModuleSchema:
         source=mod.get("source"),
         source_uri=mod.get("source_uri"),
         created_at=str(created_raw) if created_raw is not None else None,
+    )
+
+
+def to_schema_profile_summary_schema(
+    prof: dict[str, Any],
+) -> SchemaProfileSummarySchema:
+    """Converts a schema profile summary dict into `SchemaProfileSummarySchema`."""
+    return SchemaProfileSummarySchema(
+        profile_id=str(prof.get("profile_id", "")),
+        content_id=prof.get("content_id"),
+        module_count=int(prof.get("module_count", 0) or 0),
+        created_at=prof.get("created_at"),
+        updated_at=prof.get("updated_at"),
+    )
+
+
+def _to_schema_tree_node_schema(node: dict[str, Any]) -> SchemaTreeNodeSchema:
+    return SchemaTreeNodeSchema(
+        id=str(node.get("id", "")),
+        name=str(node.get("name", "")),
+        module=str(node.get("module", "")),
+        kind=str(node.get("kind", "")),
+        path=str(node.get("path", "")),
+        config=bool(node.get("config", True)),
+        type=node.get("type"),
+        constraint=node.get("constraint"),
+        description=node.get("description"),
+        keys=[str(k) for k in (node.get("keys") or [])],
+        children=[_to_schema_tree_node_schema(ch) for ch in (node.get("children") or [])],
+    )
+
+
+def to_schema_tree_response_schema(
+    tree: dict[str, Any],
+) -> SchemaTreeResponseSchema:
+    """Converts `SchemaCatalogService.get_profile_tree` dict into `SchemaTreeResponseSchema`."""
+    return SchemaTreeResponseSchema(
+        profile_id=str(tree.get("profile_id", "")),
+        module_count=int(tree.get("module_count", 0) or 0),
+        nodes=[_to_schema_tree_node_schema(n) for n in (tree.get("nodes") or [])],
     )

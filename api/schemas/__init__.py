@@ -29,7 +29,10 @@ from api.schemas.operations import (
 )
 from api.schemas.schemas import (
     SchemaModuleSchema,
+    SchemaProfileSummarySchema,
     SchemaStatisticsResponseSchema,
+    SchemaTreeNodeSchema,
+    SchemaTreeResponseSchema,
     SchemaValidateRequestSchema,
     SchemaValidateResponseSchema,
 )
@@ -86,7 +89,10 @@ __all__ = [
     "SubscriptionCommandResponseSchema",
     "StreamEventSchema",
     "SchemaModuleSchema",
+    "SchemaProfileSummarySchema",
     "SchemaStatisticsResponseSchema",
+    "SchemaTreeNodeSchema",
+    "SchemaTreeResponseSchema",
     "SchemaValidateRequestSchema",
     "SchemaValidateResponseSchema",
     "LatencySummarySchema",

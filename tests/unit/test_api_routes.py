@@ -660,6 +660,65 @@ class TestSchemaRoutes:
         assert val_resp.status_code == 200
         assert val_resp.json() == {"valid": True, "errors": []}
 
+    def test_schema_profiles_and_tree_endpoints(self):
+        from application.exceptions import ApplicationError
+
+        app = _make_test_app()
+        fake_schema = MagicMock()
+        fake_schema.list_profiles.return_value = [
+            {
+                "profile_id": "srlinux",
+                "content_id": "abc123",
+                "module_count": 2,
+                "created_at": "2026-12-12T00:00:00",
+                "updated_at": "2026-12-12T00:00:00",
+            }
+        ]
+        fake_schema.get_profile_tree.return_value = {
+            "profile_id": "srlinux",
+            "module_count": 1,
+            "nodes": [
+                {
+                    "id": "mod:openconfig-interfaces",
+                    "name": "openconfig-interfaces",
+                    "module": "openconfig-interfaces",
+                    "kind": "module",
+                    "path": "/openconfig-interfaces",
+                    "config": True,
+                    "type": "module",
+                    "constraint": None,
+                    "description": "Interfaces module",
+                    "keys": [],
+                    "children": [],
+                }
+            ],
+        }
+        app.dependency_overrides[get_schema_service] = lambda: fake_schema
+        client = TestClient(app)
+
+        profs_resp = client.get("/api/v1/schemas/profiles", headers=ALICE_HEADERS)
+        assert profs_resp.status_code == 200
+        assert profs_resp.json()[0]["profile_id"] == "srlinux"
+        assert profs_resp.json()[0]["module_count"] == 2
+
+        tree_resp = client.get(
+            "/api/v1/schemas/profiles/srlinux/tree?max_depth=4",
+            headers=ALICE_HEADERS,
+        )
+        assert tree_resp.status_code == 200
+        assert tree_resp.json()["profile_id"] == "srlinux"
+        assert tree_resp.json()["nodes"][0]["kind"] == "module"
+
+        fake_schema.get_profile_tree.side_effect = ApplicationError(
+            "Schema profile 'missing' was not found.",
+            error_code="SCHEMA_PROFILE_NOT_FOUND",
+        )
+        not_found_resp = client.get(
+            "/api/v1/schemas/profiles/missing/tree", headers=ALICE_HEADERS
+        )
+        assert not_found_resp.status_code == 404
+        assert not_found_resp.json()["error_code"] == "SCHEMA_PROFILE_NOT_FOUND"
+
 
 class TestDeploymentHardeningAndPublicPackages:
     def test_parse_api_keys_no_default_fallback(self):
@@ -728,3 +787,43 @@ class TestDeploymentHardeningAndPublicPackages:
             "GNMIValidator",
             "NetconfValidator",
         } <= set(specs.__all__)
+
+    def test_frontend_spa_static_serving_and_api_404_preservation(self, tmp_path):
+        (tmp_path / "index.html").write_text("<!doctype html><html><body>Workbench</body></html>", encoding="utf-8")
+        assets_dir = tmp_path / "assets"
+        assets_dir.mkdir()
+        (assets_dir / "app.js").write_text("console.log('workbench');", encoding="utf-8")
+
+        app_enabled = create_app(
+            APISettings(
+                auth_enabled=False,
+                serve_frontend_dist=True,
+                frontend_dist_dir=str(tmp_path),
+            )
+        )
+        with TestClient(app_enabled) as client:
+            root_resp = client.get("/")
+            assert root_resp.status_code == 200
+            assert "Workbench" in root_resp.text
+
+            asset_resp = client.get("/assets/app.js")
+            assert asset_resp.status_code == 200
+            assert "workbench" in asset_resp.text
+
+            spa_resp = client.get("/workbench")
+            assert spa_resp.status_code == 200
+            assert "Workbench" in spa_resp.text
+
+            api_404 = client.get("/api/v1/does-not-exist")
+            assert api_404.status_code == 404
+            assert api_404.json()["detail"] == "Not Found"
+
+        app_disabled = create_app(
+            APISettings(
+                auth_enabled=False,
+                serve_frontend_dist=False,
+                frontend_dist_dir=str(tmp_path),
+            )
+        )
+        with TestClient(app_disabled) as client:
+            assert client.get("/").status_code == 404

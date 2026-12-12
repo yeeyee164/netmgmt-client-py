@@ -4,12 +4,18 @@ FastAPI routes for YANG schema catalog queries and offline pre-flight validation
 """
 
 from functools import partial
+from typing import Optional
 
 import anyio
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from application.schemas import SchemaCatalogService
-from api.adapters import to_execution_request_dto, to_schema_module_schema
+from api.adapters import (
+    to_execution_request_dto,
+    to_schema_module_schema,
+    to_schema_profile_summary_schema,
+    to_schema_tree_response_schema,
+)
 from api.deps import (
     APISettings,
     Principal,
@@ -21,7 +27,9 @@ from api.deps import (
 )
 from api.schemas.schemas import (
     SchemaModuleSchema,
+    SchemaProfileSummarySchema,
     SchemaStatisticsResponseSchema,
+    SchemaTreeResponseSchema,
     SchemaValidateRequestSchema,
     SchemaValidateResponseSchema,
 )
@@ -59,6 +67,21 @@ async def get_schema_statistics(
     return SchemaStatisticsResponseSchema(statistics=stats)
 
 
+@router.get("/profiles", response_model=list[SchemaProfileSummarySchema])
+async def list_schema_profiles(
+    principal: Principal = Depends(get_current_principal),
+    schema_service: SchemaCatalogService = Depends(get_schema_service),
+    limiter: anyio.CapacityLimiter = Depends(get_rpc_limiter),
+) -> list[SchemaProfileSummarySchema]:
+    """Lists cached and active YANG schema profiles."""
+    _ = principal
+    profiles = await anyio.to_thread.run_sync(
+        schema_service.list_profiles,
+        limiter=limiter,
+    )
+    return [to_schema_profile_summary_schema(p) for p in profiles]
+
+
 @router.get(
     "/profiles/{profile_id}/modules",
     response_model=list[SchemaModuleSchema],
@@ -77,6 +100,32 @@ async def get_profile_modules(
         limiter=limiter,
     )
     return [to_schema_module_schema(m) for m in modules]
+
+
+@router.get(
+    "/profiles/{profile_id}/tree",
+    response_model=SchemaTreeResponseSchema,
+)
+async def get_profile_tree(
+    profile_id: str,
+    module: Optional[str] = Query(default=None, min_length=1, max_length=256),
+    max_depth: int = Query(default=8, ge=1, le=20),
+    principal: Principal = Depends(get_current_principal),
+    schema_service: SchemaCatalogService = Depends(get_schema_service),
+    limiter: anyio.CapacityLimiter = Depends(get_rpc_limiter),
+) -> SchemaTreeResponseSchema:
+    """Returns compiled YANG schema tree metadata for an active or cached profile."""
+    _ = principal
+    tree = await anyio.to_thread.run_sync(
+        partial(
+            schema_service.get_profile_tree,
+            profile_id,
+            module_name=module,
+            max_depth=max_depth,
+        ),
+        limiter=limiter,
+    )
+    return to_schema_tree_response_schema(tree)
 
 
 @router.post("/validate", response_model=SchemaValidateResponseSchema)

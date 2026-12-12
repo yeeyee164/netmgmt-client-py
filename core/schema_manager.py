@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import threading
 from pathlib import Path
-from typing import Optional, Union, Sequence, Dict, Any, Callable
+from typing import Optional, Union, Sequence, Dict, Any, Callable, List
 
 logger = logging.getLogger(__name__)
 
@@ -318,3 +318,222 @@ class SchemaManager:
             schema_context=sctx,
             change=change,
         )
+
+    _INTERNAL_YANG_MODULES = frozenset({
+        "ietf-yang-metadata",
+        "yang",
+        "default",
+        "ietf-yang-schema-mount",
+    })
+
+    @staticmethod
+    def _format_snode_constraint(snode_type: Any) -> Optional[str]:
+        if snode_type is None:
+            return None
+        parts: List[str] = []
+        try:
+            if hasattr(snode_type, "range") and snode_type.range():
+                parts.append(f"range {snode_type.range()}")
+        except Exception:
+            pass
+        try:
+            if hasattr(snode_type, "length") and snode_type.length():
+                parts.append(f"length {snode_type.length()}")
+        except Exception:
+            pass
+        try:
+            if hasattr(snode_type, "enums"):
+                enum_names = [e.name() for e in snode_type.enums()]
+                if enum_names:
+                    parts.append(" | ".join(enum_names))
+        except Exception:
+            pass
+        try:
+            if hasattr(snode_type, "patterns"):
+                pats = [str(p) for p in snode_type.patterns()]
+                if pats:
+                    parts.append(f"pattern {', '.join(pats[:2])}")
+        except Exception:
+            pass
+        return "; ".join(parts) if parts else None
+
+    @classmethod
+    def _serialize_snode(
+        cls,
+        snode: Any,
+        module_name: str,
+        depth: int,
+        max_depth: int,
+    ) -> Dict[str, Any]:
+        name = str(snode.name())
+        kind = str(snode.keyword()) if hasattr(snode, "keyword") else "node"
+        path = str(snode.schema_path()) if hasattr(snode, "schema_path") else f"/{name}"
+        config = not bool(snode.config_false()) if hasattr(snode, "config_false") else True
+        description: Optional[str] = None
+        try:
+            desc = snode.description() if hasattr(snode, "description") else None
+            description = str(desc) if desc else None
+        except Exception:
+            description = None
+
+        keys: List[str] = []
+        if kind == "list" and hasattr(snode, "keys"):
+            try:
+                keys = [str(k.name()) for k in snode.keys()]
+            except Exception:
+                keys = []
+
+        type_name: Optional[str] = None
+        constraint: Optional[str] = None
+        if hasattr(snode, "type"):
+            try:
+                stype = snode.type()
+                if stype is not None:
+                    type_name = str(stype.name()) if hasattr(stype, "name") else None
+                    constraint = cls._format_snode_constraint(stype)
+            except Exception:
+                pass
+        elif kind == "list" and keys:
+            type_name = f"list (key: {', '.join(keys)})"
+        elif kind in ("container", "list", "choice", "case", "rpc", "action", "notification"):
+            type_name = kind
+
+        children: List[Dict[str, Any]] = []
+        if depth < max_depth and hasattr(snode, "children"):
+            try:
+                for child in snode.children():
+                    children.append(
+                        cls._serialize_snode(child, module_name, depth + 1, max_depth)
+                    )
+            except Exception:
+                pass
+
+        return {
+            "id": f"{module_name}:{path}",
+            "name": name,
+            "module": module_name,
+            "kind": kind,
+            "path": path,
+            "config": config,
+            "type": type_name,
+            "constraint": constraint,
+            "description": description,
+            "keys": keys,
+            "children": children,
+        }
+
+    def list_loaded_profiles(self) -> List[Dict[str, Any]]:
+        """Returns summary records for in-memory SchemaContext profiles currently loaded."""
+        with self._lock:
+            out: List[Dict[str, Any]] = []
+            for pid in self.registry.list_profile_ids():
+                sctx = self.registry.get_context(pid)
+                mod_count = 0
+                if sctx is not None:
+                    try:
+                        mod_count = sum(
+                            1
+                            for m in sctx.yang
+                            if m.implemented() and m.name() not in self._INTERNAL_YANG_MODULES
+                        )
+                    except Exception:
+                        mod_count = 0
+                out.append(
+                    {
+                        "profile_id": pid,
+                        "content_id": None,
+                        "module_count": mod_count,
+                        "created_at": None,
+                        "updated_at": None,
+                    }
+                )
+            return out
+
+    def get_profile_tree(
+        self,
+        profile_id: str,
+        module_name: Optional[str] = None,
+        max_depth: int = 8,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Builds a recursive schema node tree from a compiled libyang SchemaContext.
+        Returns None if `profile_id` is neither loaded in memory nor stored in SchemaDB.
+        """
+        with self._lock:
+            has_mem = self.registry.has_context(profile_id)
+            db_modules = self.db.get_profile_modules(profile_id)
+            has_db = self.db.get_profile_json(profile_id) is not None or len(db_modules) > 0
+            if not has_mem and not has_db:
+                return None
+
+            sctx = self.registry.get_or_create_context(profile_id=profile_id)
+            for mod_meta in db_modules:
+                m_name = mod_meta.get("name")
+                m_rev = mod_meta.get("revision")
+                if not m_name or sctx.has_module(m_name, revision=m_rev):
+                    continue
+                try:
+                    self.resolver.ensure_module(
+                        context=sctx,
+                        module_name=m_name,
+                        revision=m_rev,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[SchemaManager] Skipping cached module '%s' for tree '%s': %s",
+                        m_name,
+                        profile_id,
+                        exc,
+                    )
+
+            nodes: List[Dict[str, Any]] = []
+            modules_included = 0
+            for mod in sctx.yang:
+                try:
+                    if not mod.implemented():
+                        continue
+                    m_name = str(mod.name())
+                except Exception:
+                    continue
+                if m_name in self._INTERNAL_YANG_MODULES:
+                    continue
+                if module_name and m_name != module_name:
+                    continue
+                modules_included += 1
+                try:
+                    raw_children = list(mod.children())
+                except Exception:
+                    raw_children = []
+                if not raw_children:
+                    continue
+                mod_desc: Optional[str] = None
+                try:
+                    d = mod.description() if hasattr(mod, "description") else None
+                    mod_desc = str(d) if d else None
+                except Exception:
+                    mod_desc = None
+                serialized_children = [
+                    self._serialize_snode(ch, m_name, 1, max_depth)
+                    for ch in raw_children
+                ]
+                nodes.append(
+                    {
+                        "id": f"mod:{m_name}",
+                        "name": m_name,
+                        "module": m_name,
+                        "kind": "module",
+                        "path": f"/{m_name}",
+                        "config": True,
+                        "type": "module",
+                        "constraint": None,
+                        "description": mod_desc,
+                        "keys": [],
+                        "children": serialized_children,
+                    }
+                )
+
+            return {
+                "profile_id": profile_id,
+                "module_count": modules_included,
+                "nodes": nodes,
+            }

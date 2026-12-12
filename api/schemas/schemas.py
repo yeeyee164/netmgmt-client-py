@@ -38,3 +38,40 @@ class SchemaValidateResponseSchema(BaseModel):
 
     valid: bool
     errors: list[str] = Field(default_factory=list)
+
+
+class SchemaProfileSummarySchema(BaseModel):
+    """Summary metadata for a cached or active YANG schema profile."""
+
+    profile_id: str
+    content_id: str | None = None
+    module_count: int = 0
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class SchemaTreeNodeSchema(BaseModel):
+    """Recursive compiled YANG schema node metadata for tree exploration."""
+
+    id: str
+    name: str
+    module: str
+    kind: str
+    path: str
+    config: bool = True
+    type: str | None = None
+    constraint: str | None = None
+    description: str | None = None
+    keys: list[str] = Field(default_factory=list)
+    children: list["SchemaTreeNodeSchema"] = Field(default_factory=list)
+
+
+SchemaTreeNodeSchema.model_rebuild()
+
+
+class SchemaTreeResponseSchema(BaseModel):
+    """Compiled YANG module tree response for a schema profile."""
+
+    profile_id: str
+    module_count: int = 0
+    nodes: list[SchemaTreeNodeSchema] = Field(default_factory=list)

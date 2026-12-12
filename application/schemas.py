@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 from core.schema_manager import SchemaManager
 from core.schema_db import SchemaDB
 from application.dto import ExecutionRequestDTO
+from application.exceptions import ApplicationError
 from application.stats import ExecutionStatsScope, StatsCollector
 from modules.stats_hooks import NOOP_STATS_RECORDER, StatsRecorder
 
@@ -162,4 +163,40 @@ class SchemaCatalogService:
             List of module metadata dictionaries associated with the profile.
         """
         return self._schema_db.get_profile_modules(profile_id)
+
+    def list_profiles(self) -> List[Dict[str, Any]]:
+        """
+        Returns cached SQLite schema profiles merged with any in-memory loaded contexts.
+        """
+        db_profiles = self._schema_db.list_profiles()
+        seen = {p["profile_id"] for p in db_profiles}
+        merged = list(db_profiles)
+        if hasattr(self._schema_manager, "list_loaded_profiles"):
+            for mem_prof in self._schema_manager.list_loaded_profiles():
+                if mem_prof["profile_id"] not in seen:
+                    merged.append(mem_prof)
+                    seen.add(mem_prof["profile_id"])
+        return merged
+
+    def get_profile_tree(
+        self,
+        profile_id: str,
+        *,
+        module_name: Optional[str] = None,
+        max_depth: int = 8,
+    ) -> Dict[str, Any]:
+        """
+        Returns a compiled YANG node tree for `profile_id` or raises a 404 ApplicationError.
+        """
+        tree = self._schema_manager.get_profile_tree(
+            profile_id=profile_id,
+            module_name=module_name,
+            max_depth=max_depth,
+        )
+        if tree is None:
+            raise ApplicationError(
+                f"Schema profile '{profile_id}' was not found in cache or active contexts.",
+                error_code="SCHEMA_PROFILE_NOT_FOUND",
+            )
+        return tree
 

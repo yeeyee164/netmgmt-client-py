@@ -165,6 +165,10 @@ class ContextRegistry:
         with self._lock:
             return profile_id in self._contexts
 
+    def list_profile_ids(self) -> List[str]:
+        with self._lock:
+            return sorted(self._contexts.keys())
+
     def clear(self) -> None:
         with self._lock:
             self._contexts.clear()
