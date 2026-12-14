@@ -325,6 +325,85 @@ class SchemaManager:
         "default",
         "ietf-yang-schema-mount",
     })
+    CACHED_MODELS_PROFILE_ID = "cached-models"
+    DIR_PROFILE_PREFIX = "dir:"
+    DEVICE_VIEW_PREFIX = "device:"
+
+    def invalidate_context(self, profile_id: str) -> None:
+        """Drops a compiled SchemaContext so it recompiles on next access."""
+        with self._lock:
+            if hasattr(self.registry, "remove_context"):
+                self.registry.remove_context(profile_id)
+
+    def _discover_profile_directories(
+        self,
+        extra_profile_dirs: Sequence[Union[str, Path]] = (),
+    ) -> Dict[str, Path]:
+        """Discovers named directories containing `.yang` files without exposing paths."""
+        discovered: Dict[str, Path] = {}
+
+        profiles_root = getattr(self.db, "profiles_dir", None)
+        if profiles_root is not None and Path(profiles_root).is_dir():
+            for entry in sorted(Path(profiles_root).iterdir(), key=lambda p: p.name):
+                if entry.is_dir() and any(entry.glob("*.yang")):
+                    discovered[f"{self.DIR_PROFILE_PREFIX}{entry.name}"] = entry.resolve()
+
+        for raw in extra_profile_dirs:
+            try:
+                p = Path(raw).expanduser().resolve()
+            except OSError:
+                continue
+            if not p.is_dir():
+                continue
+            if any(p.glob("*.yang")):
+                pid = f"{self.DIR_PROFILE_PREFIX}{p.name}"
+                discovered.setdefault(pid, p)
+            for sub in sorted(p.iterdir(), key=lambda s: s.name):
+                if sub.is_dir() and any(sub.glob("*.yang")):
+                    sub_pid = f"{self.DIR_PROFILE_PREFIX}{sub.name}"
+                    discovered.setdefault(sub_pid, sub.resolve())
+
+        return discovered
+
+    @staticmethod
+    def _parse_yang_filename(file_path: Path) -> tuple[str, Optional[str]]:
+        stem = file_path.stem
+        if "@" in stem:
+            name, rev = stem.split("@", 1)
+            return name, (rev or None)
+        return stem, None
+
+    def load_from_directory(
+        self,
+        profile_id: str,
+        directory: Union[str, Path],
+    ) -> SchemaContext:
+        """Loads all `.yang` modules from `directory` into the isolated `profile_id` context."""
+        dir_path = Path(directory).expanduser().resolve()
+        with self._lock:
+            sctx = self.registry.get_or_create_context(
+                profile_id=profile_id,
+                search_dirs=[dir_path, self.db.models_dir],
+            )
+            for yang_file in sorted(dir_path.glob("*.yang"), key=lambda p: p.name):
+                mod_name, mod_rev = self._parse_yang_filename(yang_file)
+                if sctx.has_module(mod_name, revision=mod_rev):
+                    continue
+                try:
+                    self.resolver.ensure_module(
+                        context=sctx,
+                        module_name=mod_name,
+                        revision=mod_rev,
+                        search_dirs=[dir_path, self.db.models_dir],
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[SchemaManager] Skipping module '%s' from directory '%s': %s",
+                        yang_file.name,
+                        dir_path.name,
+                        exc,
+                    )
+            return sctx
 
     @staticmethod
     def _format_snode_constraint(snode_type: Any) -> Optional[str]:
@@ -441,99 +520,311 @@ class SchemaManager:
                 out.append(
                     {
                         "profile_id": pid,
+                        "display_name": pid,
+                        "source_kind": "memory",
                         "content_id": None,
                         "module_count": mod_count,
+                        "declared_module_count": mod_count,
+                        "device_keys": [],
                         "created_at": None,
                         "updated_at": None,
                     }
                 )
             return out
 
+    def list_profiles(
+        self,
+        extra_profile_dirs: Sequence[Union[str, Path]] = (),
+    ) -> List[Dict[str, Any]]:
+        """
+        Lists all available schema profiles across cached modules, directory profiles,
+        device capability views, reconciled DB profiles, and in-memory contexts.
+        """
+        with self._lock:
+            merged: List[Dict[str, Any]] = []
+            seen: set[str] = set()
+
+            cached_mods = self.db.list_modules()
+            if cached_mods:
+                merged.append(
+                    {
+                        "profile_id": self.CACHED_MODELS_PROFILE_ID,
+                        "display_name": f"Gathered Models ({len(cached_mods)})",
+                        "source_kind": "cached",
+                        "content_id": None,
+                        "module_count": len(cached_mods),
+                        "declared_module_count": len(cached_mods),
+                        "device_keys": [],
+                        "created_at": None,
+                        "updated_at": None,
+                    }
+                )
+                seen.add(self.CACHED_MODELS_PROFILE_ID)
+
+            for pid, dir_path in self._discover_profile_directories(extra_profile_dirs).items():
+                if pid in seen:
+                    continue
+                yang_count = len(list(dir_path.glob("*.yang")))
+                merged.append(
+                    {
+                        "profile_id": pid,
+                        "display_name": dir_path.name,
+                        "source_kind": "directory",
+                        "content_id": None,
+                        "module_count": yang_count,
+                        "declared_module_count": yang_count,
+                        "device_keys": [],
+                        "created_at": None,
+                        "updated_at": None,
+                    }
+                )
+                seen.add(pid)
+
+            for view in self.db.list_device_model_views():
+                pid = f"{self.DEVICE_VIEW_PREFIX}{view['device_key']}"
+                if pid in seen:
+                    continue
+                merged.append(
+                    {
+                        "profile_id": pid,
+                        "display_name": f"Device View ({view['device_key']})",
+                        "source_kind": "device_view",
+                        "content_id": view["protocol"],
+                        "module_count": int(view["cached_module_count"]),
+                        "declared_module_count": int(view["declared_module_count"]),
+                        "device_keys": [view["device_key"]],
+                        "created_at": None,
+                        "updated_at": view["last_seen"],
+                    }
+                )
+                seen.add(pid)
+
+            for db_prof in self.db.list_profiles():
+                pid = db_prof["profile_id"]
+                if pid in seen:
+                    continue
+                merged.append(db_prof)
+                seen.add(pid)
+
+            for mem_prof in self.list_loaded_profiles():
+                pid = mem_prof["profile_id"]
+                if pid not in seen:
+                    merged.append(mem_prof)
+                    seen.add(pid)
+
+            return merged
+
+    def get_profile_modules(
+        self,
+        profile_id: str,
+        extra_profile_dirs: Sequence[Union[str, Path]] = (),
+    ) -> List[Dict[str, Any]]:
+        """Returns module metadata associated with any profile kind."""
+        with self._lock:
+            if profile_id == self.CACHED_MODELS_PROFILE_ID:
+                return self.db.list_modules()
+
+            if profile_id.startswith(self.DIR_PROFILE_PREFIX):
+                dirs = self._discover_profile_directories(extra_profile_dirs)
+                matched = dirs.get(profile_id)
+                if matched is None:
+                    return []
+                out: List[Dict[str, Any]] = []
+                for yf in sorted(matched.glob("*.yang"), key=lambda p: p.name):
+                    m_name, m_rev = self._parse_yang_filename(yf)
+                    out.append(
+                        {
+                            "module_id": None,
+                            "name": m_name,
+                            "revision": m_rev,
+                            "namespace": None,
+                            "kind": "module",
+                            "sha256": None,
+                            "source": "local_dir",
+                            "source_uri": None,
+                            "created_at": None,
+                        }
+                    )
+                return out
+
+            if profile_id.startswith(self.DEVICE_VIEW_PREFIX):
+                dev_key = profile_id[len(self.DEVICE_VIEW_PREFIX) :]
+                supported = self.db.get_device_supported_models(dev_key)
+                return [
+                    {
+                        "module_id": None,
+                        "name": m["name"],
+                        "revision": m.get("cached_revision") or m.get("revision"),
+                        "namespace": m.get("namespace"),
+                        "kind": "module",
+                        "sha256": None,
+                        "source": m.get("source") or ("netconf_hello" if not m["cached"] else "cached"),
+                        "source_uri": None,
+                        "created_at": m.get("last_seen"),
+                    }
+                    for m in supported
+                    if m.get("cached")
+                ]
+
+            self.db.sync_profile_module_links(profile_id)
+            return self.db.get_profile_modules(profile_id)
+
+    def _compile_modules_into_context(
+        self,
+        profile_id: str,
+        sctx: SchemaContext,
+        modules: Sequence[Dict[str, Any]],
+        search_dirs: Sequence[Union[str, Path]] = (),
+    ) -> None:
+        for mod_meta in modules:
+            m_name = mod_meta.get("name")
+            m_rev = mod_meta.get("revision")
+            if not m_name or sctx.has_module(m_name, revision=m_rev):
+                continue
+            try:
+                self.resolver.ensure_module(
+                    context=sctx,
+                    module_name=m_name,
+                    revision=m_rev,
+                    search_dirs=search_dirs,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[SchemaManager] Skipping cached module '%s' for tree '%s': %s",
+                    m_name,
+                    profile_id,
+                    exc,
+                )
+
+    def _serialize_context_tree(
+        self,
+        profile_id: str,
+        sctx: SchemaContext,
+        module_name: Optional[str],
+        max_depth: int,
+    ) -> Dict[str, Any]:
+        nodes: List[Dict[str, Any]] = []
+        modules_included = 0
+        for mod in sctx.yang:
+            try:
+                if not mod.implemented():
+                    continue
+                m_name = str(mod.name())
+            except Exception:
+                continue
+            if m_name in self._INTERNAL_YANG_MODULES:
+                continue
+            if module_name and m_name != module_name:
+                continue
+            modules_included += 1
+            try:
+                raw_children = list(mod.children())
+            except Exception:
+                raw_children = []
+            if not raw_children:
+                continue
+            mod_desc: Optional[str] = None
+            try:
+                d = mod.description() if hasattr(mod, "description") else None
+                mod_desc = str(d) if d else None
+            except Exception:
+                mod_desc = None
+            serialized_children = [
+                self._serialize_snode(ch, m_name, 1, max_depth)
+                for ch in raw_children
+            ]
+            nodes.append(
+                {
+                    "id": f"mod:{m_name}",
+                    "name": m_name,
+                    "module": m_name,
+                    "kind": "module",
+                    "path": f"/{m_name}",
+                    "config": True,
+                    "type": "module",
+                    "constraint": None,
+                    "description": mod_desc,
+                    "keys": [],
+                    "children": serialized_children,
+                }
+            )
+
+        return {
+            "profile_id": profile_id,
+            "module_count": modules_included,
+            "nodes": nodes,
+        }
+
     def get_profile_tree(
         self,
         profile_id: str,
         module_name: Optional[str] = None,
         max_depth: int = 8,
+        extra_profile_dirs: Sequence[Union[str, Path]] = (),
     ) -> Optional[Dict[str, Any]]:
         """
         Builds a recursive schema node tree from a compiled libyang SchemaContext.
-        Returns None if `profile_id` is neither loaded in memory nor stored in SchemaDB.
+        Supports cached-models, directory profiles (`dir:*`), device views (`device:*`),
+        SQLite profiles, and in-memory loaded contexts.
         """
         with self._lock:
+            dir_map = self._discover_profile_directories(extra_profile_dirs)
+            all_search_dirs = [self.db.models_dir, *dir_map.values()]
+
+            if profile_id == self.CACHED_MODELS_PROFILE_ID:
+                cached_mods = self.db.list_modules()
+                if not cached_mods and not self.registry.has_context(profile_id):
+                    return None
+                sctx = self.registry.get_or_create_context(
+                    profile_id=profile_id,
+                    search_dirs=all_search_dirs,
+                )
+                self._compile_modules_into_context(
+                    profile_id, sctx, cached_mods, search_dirs=all_search_dirs
+                )
+                return self._serialize_context_tree(profile_id, sctx, module_name, max_depth)
+
+            if profile_id.startswith(self.DIR_PROFILE_PREFIX):
+                matched_dir = dir_map.get(profile_id)
+                if matched_dir is None:
+                    return None
+                sctx = self.load_from_directory(profile_id, matched_dir)
+                return self._serialize_context_tree(profile_id, sctx, module_name, max_depth)
+
+            if profile_id.startswith(self.DEVICE_VIEW_PREFIX):
+                dev_key = profile_id[len(self.DEVICE_VIEW_PREFIX) :]
+                supported = self.db.get_device_supported_models(dev_key)
+                if not supported and not self.registry.has_context(profile_id):
+                    return None
+                sctx = self.registry.get_or_create_context(
+                    profile_id=profile_id,
+                    search_dirs=all_search_dirs,
+                )
+                cached_subset = [
+                    {
+                        "name": m["name"],
+                        "revision": m.get("cached_revision") or m.get("revision"),
+                    }
+                    for m in supported
+                    if m.get("cached")
+                ]
+                self._compile_modules_into_context(
+                    profile_id, sctx, cached_subset, search_dirs=all_search_dirs
+                )
+                return self._serialize_context_tree(profile_id, sctx, module_name, max_depth)
+
             has_mem = self.registry.has_context(profile_id)
+            self.db.sync_profile_module_links(profile_id)
             db_modules = self.db.get_profile_modules(profile_id)
             has_db = self.db.get_profile_json(profile_id) is not None or len(db_modules) > 0
             if not has_mem and not has_db:
                 return None
 
-            sctx = self.registry.get_or_create_context(profile_id=profile_id)
-            for mod_meta in db_modules:
-                m_name = mod_meta.get("name")
-                m_rev = mod_meta.get("revision")
-                if not m_name or sctx.has_module(m_name, revision=m_rev):
-                    continue
-                try:
-                    self.resolver.ensure_module(
-                        context=sctx,
-                        module_name=m_name,
-                        revision=m_rev,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "[SchemaManager] Skipping cached module '%s' for tree '%s': %s",
-                        m_name,
-                        profile_id,
-                        exc,
-                    )
-
-            nodes: List[Dict[str, Any]] = []
-            modules_included = 0
-            for mod in sctx.yang:
-                try:
-                    if not mod.implemented():
-                        continue
-                    m_name = str(mod.name())
-                except Exception:
-                    continue
-                if m_name in self._INTERNAL_YANG_MODULES:
-                    continue
-                if module_name and m_name != module_name:
-                    continue
-                modules_included += 1
-                try:
-                    raw_children = list(mod.children())
-                except Exception:
-                    raw_children = []
-                if not raw_children:
-                    continue
-                mod_desc: Optional[str] = None
-                try:
-                    d = mod.description() if hasattr(mod, "description") else None
-                    mod_desc = str(d) if d else None
-                except Exception:
-                    mod_desc = None
-                serialized_children = [
-                    self._serialize_snode(ch, m_name, 1, max_depth)
-                    for ch in raw_children
-                ]
-                nodes.append(
-                    {
-                        "id": f"mod:{m_name}",
-                        "name": m_name,
-                        "module": m_name,
-                        "kind": "module",
-                        "path": f"/{m_name}",
-                        "config": True,
-                        "type": "module",
-                        "constraint": None,
-                        "description": mod_desc,
-                        "keys": [],
-                        "children": serialized_children,
-                    }
-                )
-
-            return {
-                "profile_id": profile_id,
-                "module_count": modules_included,
-                "nodes": nodes,
-            }
+            sctx = self.registry.get_or_create_context(
+                profile_id=profile_id,
+                search_dirs=all_search_dirs,
+            )
+            self._compile_modules_into_context(
+                profile_id, sctx, db_modules, search_dirs=all_search_dirs
+            )
+            return self._serialize_context_tree(profile_id, sctx, module_name, max_depth)

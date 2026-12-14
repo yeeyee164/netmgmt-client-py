@@ -36,6 +36,11 @@ from api.schemas.operations import (
     TelemetryPolicySchema,
 )
 from api.schemas.schemas import (
+    DeviceSchemaSummarySchema,
+    NetconfDiscoverModelsResponseSchema,
+    NetconfFetchItemResultSchema,
+    NetconfFetchModelsResponseSchema,
+    NetconfSupportedModelSchema,
     SchemaModuleSchema,
     SchemaProfileSummarySchema,
     SchemaTreeNodeSchema,
@@ -73,6 +78,36 @@ def _is_path_allowed(candidate: Path, allowed_roots: tuple[str, ...]) -> bool:
     return False
 
 
+def _validate_target_and_paths(
+    *,
+    target: str,
+    tls_ca: Optional[str],
+    tls_cert: Optional[str],
+    tls_key: Optional[str],
+    ssh_key: Optional[str],
+    settings: APISettings,
+    allow_adhoc_check: bool,
+) -> None:
+    if allow_adhoc_check and not settings.allow_adhoc_endpoints:
+        raise PermissionDeniedError(
+            "Ad-hoc device endpoints are disabled by server security policy."
+        )
+
+    if settings.allowed_targets:
+        host = target.split(":", 1)[0]
+        if target not in settings.allowed_targets and host not in settings.allowed_targets:
+            raise PermissionDeniedError(
+                f"Target '{target}' is not permitted by the configured target allow-list."
+            )
+
+    if not settings.allow_client_filesystem_paths:
+        if any([tls_ca, tls_cert, tls_key, ssh_key]):
+            raise InvalidRequestError(
+                "Client-supplied certificate or SSH key filesystem paths are not permitted by server security policy.",
+                error_code="FORBIDDEN_FILESYSTEM_PATH",
+            )
+
+
 def enforce_endpoint_security_policy(
     ep: AdhocEndpointSchema,
     settings: APISettings,
@@ -80,24 +115,31 @@ def enforce_endpoint_security_policy(
     allow_adhoc_check: bool = True,
 ) -> None:
     """Enforces target allow-lists, ad-hoc toggles, and filesystem path restrictions."""
-    if allow_adhoc_check and not settings.allow_adhoc_endpoints:
-        raise PermissionDeniedError(
-            "Ad-hoc device endpoints are disabled by server security policy."
-        )
+    _validate_target_and_paths(
+        target=ep.target,
+        tls_ca=ep.tls_ca,
+        tls_cert=ep.tls_cert,
+        tls_key=ep.tls_key,
+        ssh_key=ep.ssh_key,
+        settings=settings,
+        allow_adhoc_check=allow_adhoc_check,
+    )
 
-    if settings.allowed_targets:
-        host = ep.target.split(":", 1)[0]
-        if ep.target not in settings.allowed_targets and host not in settings.allowed_targets:
-            raise PermissionDeniedError(
-                f"Target '{ep.target}' is not permitted by the configured target allow-list."
-            )
 
-    if not settings.allow_client_filesystem_paths:
-        if any([ep.tls_ca, ep.tls_cert, ep.tls_key, ep.ssh_key]):
-            raise InvalidRequestError(
-                "Client-supplied certificate or SSH key filesystem paths are not permitted by server security policy.",
-                error_code="FORBIDDEN_FILESYSTEM_PATH",
-            )
+def enforce_endpoint_dto_security_policy(
+    ep: AdhocEndpointDTO,
+    settings: APISettings,
+) -> None:
+    """Enforces target allow-lists and filesystem path restrictions on parsed DTOs."""
+    _validate_target_and_paths(
+        target=ep.target,
+        tls_ca=ep.tls_ca,
+        tls_cert=ep.tls_cert,
+        tls_key=ep.tls_key,
+        ssh_key=ep.ssh_key,
+        settings=settings,
+        allow_adhoc_check=False,
+    )
 
 
 def enforce_schema_dirs_policy(
@@ -529,10 +571,74 @@ def to_schema_profile_summary_schema(
     """Converts a schema profile summary dict into `SchemaProfileSummarySchema`."""
     return SchemaProfileSummarySchema(
         profile_id=str(prof.get("profile_id", "")),
+        display_name=prof.get("display_name"),
+        source_kind=prof.get("source_kind"),
         content_id=prof.get("content_id"),
         module_count=int(prof.get("module_count", 0) or 0),
+        declared_module_count=int(
+            prof.get("declared_module_count", prof.get("module_count", 0)) or 0
+        ),
+        device_keys=[str(k) for k in (prof.get("device_keys") or [])],
         created_at=prof.get("created_at"),
         updated_at=prof.get("updated_at"),
+    )
+
+
+def to_device_schema_summary_schema(data: dict[str, Any]) -> DeviceSchemaSummarySchema:
+    return DeviceSchemaSummarySchema(
+        device_id=str(data.get("device_id", "")),
+        target=str(data.get("target", "")),
+        protocol=str(data.get("protocol", "")),
+        active_profile_id=data.get("active_profile_id"),
+        supported_models_count=int(data.get("supported_models_count", 0) or 0),
+        cached_models_count=int(data.get("cached_models_count", 0) or 0),
+    )
+
+
+def to_netconf_discover_models_response_schema(
+    data: dict[str, Any],
+) -> NetconfDiscoverModelsResponseSchema:
+    return NetconfDiscoverModelsResponseSchema(
+        device_id=str(data.get("device_id", "")),
+        target=str(data.get("target", "")),
+        profile_id=str(data.get("profile_id", "")),
+        capabilities_count=int(data.get("capabilities_count", 0) or 0),
+        total_models=int(data.get("total_models", 0) or 0),
+        cached_count=int(data.get("cached_count", 0) or 0),
+        models=[
+            NetconfSupportedModelSchema(
+                name=str(m.get("name", "")),
+                revision=m.get("revision"),
+                namespace=m.get("namespace"),
+                features=[str(f) for f in (m.get("features") or [])],
+                cached=bool(m.get("cached", False)),
+                cached_revision=m.get("cached_revision"),
+                source=m.get("source"),
+                last_seen=m.get("last_seen"),
+            )
+            for m in (data.get("models") or [])
+        ],
+    )
+
+
+def to_netconf_fetch_models_response_schema(
+    data: dict[str, Any],
+) -> NetconfFetchModelsResponseSchema:
+    return NetconfFetchModelsResponseSchema(
+        device_id=str(data.get("device_id", "")),
+        target=str(data.get("target", "")),
+        profile_id=str(data.get("profile_id", "")),
+        fetched_count=int(data.get("fetched_count", 0) or 0),
+        failed_count=int(data.get("failed_count", 0) or 0),
+        results=[
+            NetconfFetchItemResultSchema(
+                name=str(r.get("name", "")),
+                revision=r.get("revision"),
+                success=bool(r.get("success", False)),
+                error=redact_sensitive_text(r.get("error")),
+            )
+            for r in (data.get("results") or [])
+        ],
     )
 
 

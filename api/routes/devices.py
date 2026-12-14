@@ -5,9 +5,14 @@ FastAPI routes for device inventory and profile management.
 
 from fastapi import APIRouter, Depends, Response, status
 
-from application.devices import DeviceRegistryService
-from application.exceptions import DeviceNotFoundError
+from application.devices import (
+    DeviceRegistryService,
+    load_endpoints_from_env_file,
+    parse_endpoints_from_content,
+)
+from application.exceptions import DeviceNotFoundError, InvalidRequestError
 from api.adapters import (
+    enforce_endpoint_dto_security_policy,
     enforce_endpoint_security_policy,
     to_adhoc_endpoint_dto,
     to_device_profile_response,
@@ -20,6 +25,8 @@ from api.deps import (
     get_device_registry,
 )
 from api.schemas.devices import (
+    DeviceImportRequestSchema,
+    DeviceImportResponseSchema,
     DeviceProfileResponseSchema,
     DeviceRegisterRequestSchema,
 )
@@ -60,6 +67,48 @@ async def register_device(
     endpoint_dto = to_adhoc_endpoint_dto(payload.endpoint)
     registry.register_device(payload.device_id, endpoint_dto)
     return to_device_profile_response(payload.device_id, endpoint_dto)
+
+
+@router.post("/import", response_model=DeviceImportResponseSchema)
+async def import_devices(
+    payload: DeviceImportRequestSchema,
+    principal: Principal = Depends(get_current_principal),
+    settings: APISettings = Depends(get_api_settings),
+    registry: DeviceRegistryService = Depends(get_device_registry),
+) -> DeviceImportResponseSchema:
+    """Imports multiple device profiles from uploaded JSON/YAML or an allowed server path."""
+    _ = principal
+    if payload.server_file_path and payload.server_file_path.strip():
+        if not settings.allow_client_filesystem_paths:
+            raise InvalidRequestError(
+                "Loading device configs from server paths is disabled (NETMGMT_ALLOW_CLIENT_PATHS=false). "
+                "Upload the config file directly instead.",
+                error_code="FORBIDDEN_FILESYSTEM_PATH",
+            )
+        parsed = load_endpoints_from_env_file(payload.server_file_path.strip())
+    else:
+        parsed = parse_endpoints_from_content(
+            payload.content or "",
+            filename=payload.filename,
+        )
+
+    for ep in parsed.values():
+        enforce_endpoint_dto_security_policy(ep, settings)
+
+    imported: list[DeviceProfileResponseSchema] = []
+    skipped: list[str] = []
+    for dev_id, ep in parsed.items():
+        if not payload.replace_existing and registry.has_device(dev_id):
+            skipped.append(dev_id)
+            continue
+        registry.register_device(dev_id, ep)
+        imported.append(to_device_profile_response(dev_id, ep))
+
+    return DeviceImportResponseSchema(
+        imported_count=len(imported),
+        devices=imported,
+        skipped=skipped,
+    )
 
 
 @router.get("/{device_id}", response_model=DeviceProfileResponseSchema)

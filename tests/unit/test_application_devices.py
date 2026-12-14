@@ -126,3 +126,27 @@ class TestDeviceRegistryService:
         with pytest.raises(InvalidRequestError, match="not found"):
             registry.seed_from_env_file(tmp_path / "does_not_exist.json")
 
+    def test_parse_endpoints_from_content_json_and_yaml(self):
+        from application.devices import parse_endpoints_from_content
+
+        yaml_text = """
+        devices:
+          leaf-01:
+            target: 10.1.0.1:57400
+            protocol: gnmi
+            username: admin
+            insecure: true
+          spine-01:
+            target: 10.1.0.2:830
+            protocol: netconf
+            username: root
+            password: secret
+        """
+        parsed_yaml = parse_endpoints_from_content(yaml_text, filename="lab.yaml")
+        assert set(parsed_yaml.keys()) == {"leaf-01", "spine-01"}
+        assert parsed_yaml["leaf-01"].insecure is True
+        assert parsed_yaml["spine-01"].protocol == "netconf"
+
+        with pytest.raises(InvalidRequestError, match="empty"):
+            parse_endpoints_from_content("   ", filename="empty.json")
+

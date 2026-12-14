@@ -16,6 +16,8 @@ from api.schemas.common import (
 )
 from api.schemas.devices import (
     AdhocEndpointSchema,
+    DeviceImportRequestSchema,
+    DeviceImportResponseSchema,
     DeviceProfileResponseSchema,
     DeviceRegisterRequestSchema,
 )
@@ -28,6 +30,13 @@ from api.schemas.operations import (
     TelemetryPolicySchema,
 )
 from api.schemas.schemas import (
+    DeviceSchemaSummarySchema,
+    NetconfDiscoverModelsResponseSchema,
+    NetconfFetchItemResultSchema,
+    NetconfFetchModelsRequestSchema,
+    NetconfFetchModelsResponseSchema,
+    NetconfModelSelectionSchema,
+    NetconfSupportedModelSchema,
     SchemaModuleSchema,
     SchemaProfileSummarySchema,
     SchemaStatisticsResponseSchema,
@@ -72,6 +81,8 @@ __all__ = [
     "HealthResponseSchema",
     "ReadinessResponseSchema",
     "AdhocEndpointSchema",
+    "DeviceImportRequestSchema",
+    "DeviceImportResponseSchema",
     "DeviceRegisterRequestSchema",
     "DeviceProfileResponseSchema",
     "MutationChangeSchema",
@@ -90,6 +101,13 @@ __all__ = [
     "StreamEventSchema",
     "SchemaModuleSchema",
     "SchemaProfileSummarySchema",
+    "DeviceSchemaSummarySchema",
+    "NetconfSupportedModelSchema",
+    "NetconfDiscoverModelsResponseSchema",
+    "NetconfModelSelectionSchema",
+    "NetconfFetchModelsRequestSchema",
+    "NetconfFetchItemResultSchema",
+    "NetconfFetchModelsResponseSchema",
     "SchemaStatisticsResponseSchema",
     "SchemaTreeNodeSchema",
     "SchemaTreeResponseSchema",

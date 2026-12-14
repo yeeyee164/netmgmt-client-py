@@ -193,6 +193,10 @@ def build_services(settings: Optional[APISettings] = None) -> dict[str, Any]:
         operation_service=operation_service,
         stats_recorder=stats_collector,
     )
+    schema_service.attach_runtime_services(
+        device_registry=device_registry,
+        operation_service=operation_service,
+    )
     return {
         "device_registry": device_registry,
         "schema_service": schema_service,
