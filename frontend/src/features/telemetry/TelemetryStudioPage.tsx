@@ -11,6 +11,7 @@ import type {
   StreamEventSchema,
   SubscriptionCreateRequestSchema,
 } from '../../api/types';
+import { ResizableSplit } from '../../components/ResizableSplit';
 import { useOptionalToast } from '../../components/ToastProvider';
 import { NewSubscriptionForm } from './NewSubscriptionForm';
 import { SparklineCard } from './SparklineCard';
@@ -234,69 +235,85 @@ export const TelemetryStudioPage: React.FC<TelemetryStudioPageProps> = ({
   };
 
   return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        <div className="lg:col-span-5">
-          <NewSubscriptionForm
-            devices={devices}
-            selectedTargetId={selectedTargetId}
-            onSelectTarget={onSelectTarget}
-            initialPath={queuedTelemetryPath}
-            onConsumedInitialPath={onConsumedTelemetryPath}
-            onCreateSubscription={handleCreateSubscription}
-            isSubmitting={createMutation.isPending}
-          />
-        </div>
-
-        <div className="space-y-4 lg:col-span-7">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <SparklineCard
-              title="Stream Activity"
-              subtitle="Rolling event arrival cadence"
-              valueLabel={sparklines.throughputLabel}
-              series={sparklines.throughputSeries}
-              seriesType="throughput"
+    <ResizableSplit
+      direction="vertical"
+      storageKey="netmgmt_telemetry_vert_split"
+      defaultRatio={0.52}
+      minRatio={0.28}
+      maxRatio={0.8}
+      separatorLabel="Resize Telemetry Deck and Event Console"
+      first={
+        <ResizableSplit
+          direction="horizontal"
+          storageKey="netmgmt_telemetry_top_split"
+          defaultRatio={0.42}
+          minRatio={0.25}
+          maxRatio={0.68}
+          separatorLabel="Resize New Subscription and Stream Registry"
+          first={
+            <NewSubscriptionForm
+              devices={devices}
+              selectedTargetId={selectedTargetId}
+              onSelectTarget={onSelectTarget}
+              initialPath={queuedTelemetryPath}
+              onConsumedInitialPath={onConsumedTelemetryPath}
+              onCreateSubscription={handleCreateSubscription}
+              isSubmitting={createMutation.isPending}
             />
-            <SparklineCard
-              title="Telemetry Metric"
-              subtitle={sparklines.metricSubtitle}
-              valueLabel={sparklines.metricLabel}
-              series={sparklines.metricSeries}
-              seriesType="cpu"
-            />
-          </div>
+          }
+          second={
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <SparklineCard
+                  title="Stream Activity"
+                  subtitle="Rolling event arrival cadence"
+                  valueLabel={sparklines.throughputLabel}
+                  series={sparklines.throughputSeries}
+                  seriesType="throughput"
+                />
+                <SparklineCard
+                  title="Telemetry Metric"
+                  subtitle={sparklines.metricSubtitle}
+                  valueLabel={sparklines.metricLabel}
+                  series={sparklines.metricSeries}
+                  seriesType="cpu"
+                />
+              </div>
 
-          <SubscriptionList
-            subscriptions={subscriptions}
-            selectedSubscriptionId={selectedSubscriptionId}
-            onSelectSubscription={setSelectedSubscriptionId}
-            onTriggerPoll={handleTriggerPoll}
-            onStopSubscription={handleStopSubscription}
-            isLoading={subscriptionsQuery.isLoading}
-            isPollingId={pollingId}
-            isStoppingId={stoppingId}
-            errorMessage={
-              subscriptionsQuery.error instanceof Error
-                ? subscriptionsQuery.error.message
-                : null
-            }
-          />
-        </div>
-      </div>
-
-      <StreamEventConsole
-        subscriptionName={
-          selectedSubscription?.subscription_name ?? selectedSubscriptionId
-        }
-        status={stream.status}
-        events={stream.events}
-        totalReceived={stream.totalReceived}
-        bufferedWhilePaused={stream.bufferedWhilePaused}
-        paused={paused}
-        lastError={stream.lastError}
-        onTogglePause={() => setPaused((prev) => !prev)}
-        onClear={stream.clear}
-      />
-    </div>
+              <SubscriptionList
+                subscriptions={subscriptions}
+                selectedSubscriptionId={selectedSubscriptionId}
+                onSelectSubscription={setSelectedSubscriptionId}
+                onTriggerPoll={handleTriggerPoll}
+                onStopSubscription={handleStopSubscription}
+                isLoading={subscriptionsQuery.isLoading}
+                isPollingId={pollingId}
+                isStoppingId={stoppingId}
+                errorMessage={
+                  subscriptionsQuery.error instanceof Error
+                    ? subscriptionsQuery.error.message
+                    : null
+                }
+              />
+            </div>
+          }
+        />
+      }
+      second={
+        <StreamEventConsole
+          subscriptionName={
+            selectedSubscription?.subscription_name ?? selectedSubscriptionId
+          }
+          status={stream.status}
+          events={stream.events}
+          totalReceived={stream.totalReceived}
+          bufferedWhilePaused={stream.bufferedWhilePaused}
+          paused={paused}
+          lastError={stream.lastError}
+          onTogglePause={() => setPaused((prev) => !prev)}
+          onClear={stream.clear}
+        />
+      }
+    />
   );
 };

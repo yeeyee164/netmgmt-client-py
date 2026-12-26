@@ -1,21 +1,72 @@
 import { useCallback, useSyncExternalStore } from 'react';
 import type {
   DeviceProfileResponseSchema,
-  OperationStepSchema,
-  ProtocolLiteral,
+  ExecutionStatsSchema,
+  StepResultSchema,
 } from '../../api/types';
+import type {
+  PipelineProtocolKind,
+  WorkbenchStep,
+} from '../workbench/presets';
+
+export interface AuditStepResultSummary {
+  op_type: string;
+  op_id?: string | null;
+  success: boolean;
+  error?: string | null;
+  error_code?: string | null;
+  dataPreview?: string | null;
+}
 
 export interface AuditLogEntry {
   id: string;
   timestamp: string;
   deviceId: string;
   target: string;
-  protocol: ProtocolLiteral;
+  protocol: PipelineProtocolKind;
   summary: string;
   status: 'OK' | 'ERROR' | 'YANG_ERR';
   latencyMs: number;
   errorMessage?: string | null;
-  steps: OperationStepSchema[];
+  errorCode?: string | null;
+  responsePreview?: string | null;
+  stepResults?: AuditStepResultSummary[];
+  executionStats?: ExecutionStatsSchema | null;
+  source?: 'workbench' | 'test_caps' | 'session_action';
+  steps: WorkbenchStep[];
+}
+
+export function buildBoundedJsonPreview(
+  value: unknown,
+  maxChars = 16384,
+): string | null {
+  if (value === null || value === undefined) return null;
+  let text: string;
+  if (typeof value === 'string') {
+    text = value;
+  } else {
+    try {
+      text = JSON.stringify(value, null, 2);
+    } catch {
+      text = String(value);
+    }
+  }
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n... [truncated]`;
+}
+
+export function summarizeStepResults(
+  results: StepResultSchema[] | undefined,
+): AuditStepResultSummary[] {
+  if (!results || results.length === 0) return [];
+  return results.map((r) => ({
+    op_type: r.op_type,
+    op_id: r.op_id,
+    success: r.success,
+    error: r.error,
+    error_code: r.error_code,
+    dataPreview: buildBoundedJsonPreview(r.data, 4096),
+  }));
 }
 
 export interface DeviceObservation {
@@ -77,7 +128,16 @@ export function getAuditLogEntries(): AuditLogEntry[] {
 }
 
 export function appendAuditLogEntry(entry: AuditLogEntry): void {
-  auditEntriesCache = [entry, ...auditEntriesCache].slice(0, MAX_AUDIT_ENTRIES);
+  const boundedEntry: AuditLogEntry = {
+    ...entry,
+    ...(entry.responsePreview !== undefined
+      ? { responsePreview: buildBoundedJsonPreview(entry.responsePreview, 16384) }
+      : {}),
+  };
+  auditEntriesCache = [boundedEntry, ...auditEntriesCache].slice(
+    0,
+    MAX_AUDIT_ENTRIES,
+  );
   writeSessionJson(AUDIT_LOG_STORAGE_KEY, auditEntriesCache);
   notifyAuditListeners();
 }

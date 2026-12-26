@@ -1,19 +1,25 @@
-import { Plus, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, Maximize2, Plus, Trash2 } from 'lucide-react';
 import type {
   DatastoreLiteral,
   FilterTypeLiteral,
   MutationChangeSchema,
   MutationOperationLiteral,
-  OperationStepSchema,
   ProtocolLiteral,
 } from '../../api/types';
-import { normalizeOpType } from './presets';
+import {
+  normalizeOpType,
+  resolveStepProtocol,
+  type WorkbenchStep,
+} from './presets';
 
 export interface StepEditorProps {
   protocol: ProtocolLiteral;
-  step: OperationStepSchema | undefined;
+  step: WorkbenchStep | undefined;
   stepIndex: number;
-  onChange: (updated: OperationStepSchema) => void;
+  onChange: (updated: WorkbenchStep) => void;
+  onPopOut?: () => void;
+  isFloating?: boolean;
 }
 
 const GNMI_ENCODINGS = ['json_ietf', 'json', 'proto', 'ascii', 'bytes'] as const;
@@ -29,6 +35,31 @@ const GNMI_VALUE_TYPES = [
   'json',
   'json_ietf',
 ] as const;
+
+const NETCONF_XML_TEMPLATES = {
+  interfaceMtu: `<config>
+  <interfaces xmlns="http://openconfig.net/yang/interfaces">
+    <interface>
+      <name>eth0</name>
+      <config>
+        <mtu>1500</mtu>
+      </config>
+    </interface>
+  </interfaces>
+</config>`,
+  hostname: `<config>
+  <system xmlns="http://openconfig.net/yang/system">
+    <config>
+      <hostname>edge-router-01</hostname>
+    </config>
+  </system>
+</config>`,
+  subtreeFilter: `<interfaces xmlns="http://openconfig.net/yang/interfaces">
+  <interface>
+    <name>eth0</name>
+  </interface>
+</interfaces>`,
+} as const;
 
 function coerceMutationValue(raw: string, valueType?: string | null): unknown {
   const t = (valueType ?? 'string').toLowerCase();
@@ -63,31 +94,271 @@ function coerceMutationValue(raw: string, valueType?: string | null): unknown {
   return raw;
 }
 
-export function StepEditor({
+interface MutationChangesEditorProps {
+  protocol: ProtocolLiteral;
+  changes: MutationChangeSchema[];
+  onChangeList: (next: MutationChangeSchema[]) => void;
+}
+
+function MutationChangesEditor({
   protocol,
+  changes,
+  onChangeList,
+}: MutationChangesEditorProps) {
+  const updateChange = (
+    changeIdx: number,
+    patch: Partial<MutationChangeSchema>,
+  ) => {
+    onChangeList(
+      changes.map((ch, idx) => (idx === changeIdx ? { ...ch, ...patch } : ch)),
+    );
+  };
+
+  const addChange = () => {
+    onChangeList([
+      ...changes,
+      {
+        path: '/interfaces/interface[name=ethernet-1/1]/config/description',
+        operation: 'merge',
+        value: '',
+        value_type: 'string',
+      },
+    ]);
+  };
+
+  const removeChange = (changeIdx: number) => {
+    onChangeList(changes.filter((_, idx) => idx !== changeIdx));
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+          Mutation Changes ({changes.length})
+        </span>
+        <button
+          type="button"
+          onClick={addChange}
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 text-[11px] font-semibold"
+        >
+          <Plus className="w-3 h-3" aria-hidden="true" />
+          <span>Add Change</span>
+        </button>
+      </div>
+
+      {changes.length === 0 ? (
+        <div className="p-3 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-400 text-center">
+          Add at least one mutation change.
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {changes.map((ch, idx) => {
+            const op = ch.operation ?? 'merge';
+            const isDelete = op === 'delete' || op === 'remove';
+            return (
+              <div
+                key={idx}
+                className="p-2.5 rounded-xl bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-mono uppercase text-slate-400">
+                    Change #{idx + 1}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => removeChange(idx)}
+                    aria-label={`Remove change ${idx + 1}`}
+                    className="p-1 rounded text-rose-500 hover:bg-rose-500/15"
+                  >
+                    <Trash2 className="w-3 h-3" aria-hidden="true" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label
+                      htmlFor={`change-op-${idx}`}
+                      className="block text-[11px] text-slate-500 mb-1"
+                    >
+                      Operation
+                    </label>
+                    <select
+                      id={`change-op-${idx}`}
+                      value={op}
+                      onChange={(e) =>
+                        updateChange(idx, {
+                          operation: e.target.value as MutationOperationLiteral,
+                        })
+                      }
+                      className="w-full px-2 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+                    >
+                      <option value="merge">merge (gNMI update)</option>
+                      <option value="replace">replace</option>
+                      <option value="delete">delete</option>
+                      {protocol === 'netconf' && (
+                        <>
+                          <option value="create">create</option>
+                          <option value="remove">remove</option>
+                        </>
+                      )}
+                    </select>
+                  </div>
+
+                  {!isDelete && (
+                    <div>
+                      <label
+                        htmlFor={`change-type-${idx}`}
+                        className="block text-[11px] text-slate-500 mb-1"
+                      >
+                        Value Type
+                      </label>
+                      <select
+                        id={`change-type-${idx}`}
+                        value={ch.value_type ?? 'string'}
+                        onChange={(e) =>
+                          updateChange(idx, {
+                            value_type: e.target.value,
+                            value: coerceMutationValue(
+                              String(ch.value ?? ''),
+                              e.target.value,
+                            ),
+                          })
+                        }
+                        className="w-full px-2 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+                      >
+                        {GNMI_VALUE_TYPES.map((vt) => (
+                          <option key={vt} value={vt}>
+                            {vt}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor={`change-path-${idx}`}
+                    className="block text-[11px] text-slate-500 mb-1"
+                  >
+                    Target Path (wildcards disallowed)
+                  </label>
+                  <input
+                    id={`change-path-${idx}`}
+                    type="text"
+                    value={ch.path}
+                    onChange={(e) => updateChange(idx, { path: e.target.value })}
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+                  />
+                </div>
+
+                {!isDelete && (
+                  <div>
+                    <label
+                      htmlFor={`change-val-${idx}`}
+                      className="block text-[11px] text-slate-500 mb-1"
+                    >
+                      Value
+                    </label>
+                    <input
+                      id={`change-val-${idx}`}
+                      type="text"
+                      value={
+                        ch.value === undefined || ch.value === null
+                          ? ''
+                          : String(ch.value)
+                      }
+                      onChange={(e) =>
+                        updateChange(idx, {
+                          value: coerceMutationValue(e.target.value, ch.value_type),
+                        })
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function StepEditor({
+  protocol: fallbackProtocol,
   step,
   stepIndex,
-  onChange,
+  onChange: onChangeProp,
+  onPopOut,
+  isFloating = false,
 }: StepEditorProps) {
+  const lastXmlDraftRef = useRef<string>(step?.xml_payload ?? '');
+  const [showAdvancedOpts, setShowAdvancedOpts] = useState(false);
+  const [rawOptsDraft, setRawOptsDraft] = useState('{}');
+  const [rawOptsError, setRawOptsError] = useState<string | null>(null);
+  const [editPayloadMode, setEditPayloadMode] = useState<'xml' | 'changes'>(() =>
+    step?.changes && step.changes.length > 0 && !step.xml_payload ? 'changes' : 'xml',
+  );
+
+  useEffect(() => {
+    setRawOptsDraft(JSON.stringify(step?.options ?? {}, null, 2));
+    setRawOptsError(null);
+  }, [stepIndex, step?.op_type, step?.options]);
+
+  useEffect(() => {
+    if (step?.changes && step.changes.length > 0 && !step.xml_payload) {
+      setEditPayloadMode('changes');
+    } else {
+      setEditPayloadMode('xml');
+    }
+    lastXmlDraftRef.current = step?.xml_payload ?? '';
+  }, [stepIndex, step?.op_type]); // eslint-disable-line react-hooks/exhaustive-deps
+
   if (!step) {
     return (
-      <div className="md:col-span-7 p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 flex items-center justify-center text-xs text-slate-400">
+      <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 flex items-center justify-center text-xs text-slate-400">
         Select a step to configure its parameters.
       </div>
     );
   }
 
+  const protocol = resolveStepProtocol(step, fallbackProtocol);
+  const onChange = (updated: WorkbenchStep) =>
+    onChangeProp({ ...updated, protocol });
+
   const norm = normalizeOpType(step.op_type);
   const options = step.options ?? {};
 
   const updateOptions = (patch: Record<string, unknown>) => {
+    const merged: Record<string, unknown> = { ...options, ...patch };
+    for (const [k, v] of Object.entries(merged)) {
+      if (v === undefined) {
+        delete merged[k];
+      }
+    }
     onChange({
       ...step,
-      options: {
-        ...options,
-        ...patch,
-      },
+      options: merged,
     });
+  };
+
+  const applyRawOptions = () => {
+    try {
+      const parsed = JSON.parse(rawOptsDraft);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        setRawOptsError('Advanced options must be a JSON object.');
+        return;
+      }
+      setRawOptsError(null);
+      onChange({
+        ...step,
+        options: parsed as Record<string, unknown>,
+      });
+    } catch (err) {
+      setRawOptsError(err instanceof Error ? err.message : 'Invalid JSON syntax.');
+    }
   };
 
   const renderFields = () => {
@@ -115,7 +386,7 @@ export function StepEditor({
             </label>
             <textarea
               id="step-paths-input"
-              rows={2}
+              rows={isFloating ? 3 : 2}
               value={pathsText}
               onChange={(e) =>
                 onChange({
@@ -223,7 +494,7 @@ export function StepEditor({
               </select>
             </div>
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <div>
                   <label
@@ -250,16 +521,57 @@ export function StepEditor({
                     <option value="subtree">subtree</option>
                   </select>
                 </div>
-                <div className="sm:col-span-2">
-                  <label
-                    htmlFor="step-filter-expr"
-                    className="block text-[11px] text-slate-500 mb-1"
-                  >
-                    Filter Expression (optional)
-                  </label>
-                  <input
+
+                {step.filter_type !== 'subtree' && (
+                  <div className="sm:col-span-2">
+                    <label
+                      htmlFor="step-filter-expr"
+                      className="block text-[11px] text-slate-500 mb-1"
+                    >
+                      Filter Expression (optional)
+                    </label>
+                    <input
+                      id="step-filter-expr"
+                      type="text"
+                      value={step.filter_expression ?? ''}
+                      onChange={(e) =>
+                        onChange({
+                          ...step,
+                          filter_expression: e.target.value || null,
+                        })
+                      }
+                      placeholder="/interfaces/interface[name='eth0']"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {step.filter_type === 'subtree' && (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label
+                      htmlFor="step-filter-expr"
+                      className="block text-[11px] text-slate-500"
+                    >
+                      XML Subtree Filter
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChange({
+                          ...step,
+                          filter_expression: NETCONF_XML_TEMPLATES.subtreeFilter,
+                        })
+                      }
+                      className="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-[10px] font-mono hover:bg-cyan-500/20"
+                    >
+                      Insert Subtree Template
+                    </button>
+                  </div>
+                  <textarea
                     id="step-filter-expr"
-                    type="text"
+                    rows={isFloating ? 8 : 4}
                     value={step.filter_expression ?? ''}
                     onChange={(e) =>
                       onChange({
@@ -267,11 +579,11 @@ export function StepEditor({
                         filter_expression: e.target.value || null,
                       })
                     }
-                    placeholder="/interfaces/interface[name='eth0']"
-                    className="w-full px-2.5 py-1.5 rounded-lg bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+                    placeholder="<interfaces xmlns='http://openconfig.net/yang/interfaces'/>"
+                    className="term-surface w-full p-2.5 rounded-xl bg-term text-cyan-300 border border-slate-800 font-mono text-[11px] focus:outline-none focus:ring-2 focus:ring-cyan-500"
                   />
                 </div>
-              </div>
+              )}
             </div>
           )}
         </div>
@@ -283,195 +595,13 @@ export function StepEditor({
       const encoding =
         typeof options.encoding === 'string' ? options.encoding : 'json_ietf';
 
-      const updateChange = (
-        changeIdx: number,
-        patch: Partial<MutationChangeSchema>,
-      ) => {
-        const next = changes.map((ch, idx) =>
-          idx === changeIdx ? { ...ch, ...patch } : ch,
-        );
-        onChange({ ...step, changes: next });
-      };
-
-      const addChange = () => {
-        onChange({
-          ...step,
-          changes: [
-            ...changes,
-            {
-              path: '/interfaces/interface[name=ethernet-1/1]/config/description',
-              operation: 'merge',
-              value: '',
-              value_type: 'string',
-            },
-          ],
-        });
-      };
-
-      const removeChange = (changeIdx: number) => {
-        onChange({
-          ...step,
-          changes: changes.filter((_, idx) => idx !== changeIdx),
-        });
-      };
-
       return (
         <div className="space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-              Mutation Changes ({changes.length})
-            </span>
-            <button
-              type="button"
-              onClick={addChange}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 text-[11px] font-semibold"
-            >
-              <Plus className="w-3 h-3" aria-hidden="true" />
-              <span>Add Change</span>
-            </button>
-          </div>
-
-          {changes.length === 0 ? (
-            <div className="p-3 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-400 text-center">
-              Add at least one mutation change.
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {changes.map((ch, idx) => {
-                const op = ch.operation ?? 'merge';
-                const isDelete = op === 'delete' || op === 'remove';
-                return (
-                  <div
-                    key={idx}
-                    className="p-2.5 rounded-xl bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-2"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[10px] font-mono uppercase text-slate-400">
-                        Change #{idx + 1}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => removeChange(idx)}
-                        aria-label={`Remove change ${idx + 1}`}
-                        className="p-1 rounded text-rose-500 hover:bg-rose-500/15"
-                      >
-                        <Trash2 className="w-3 h-3" aria-hidden="true" />
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <div>
-                        <label
-                          htmlFor={`change-op-${idx}`}
-                          className="block text-[11px] text-slate-500 mb-1"
-                        >
-                          Operation
-                        </label>
-                        <select
-                          id={`change-op-${idx}`}
-                          value={op}
-                          onChange={(e) =>
-                            updateChange(idx, {
-                              operation: e.target.value as MutationOperationLiteral,
-                            })
-                          }
-                          className="w-full px-2 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
-                        >
-                          <option value="merge">merge (gNMI update)</option>
-                          <option value="replace">replace</option>
-                          <option value="delete">delete</option>
-                          {protocol === 'netconf' && (
-                            <>
-                              <option value="create">create</option>
-                              <option value="remove">remove</option>
-                            </>
-                          )}
-                        </select>
-                      </div>
-
-                      {!isDelete && (
-                        <div>
-                          <label
-                            htmlFor={`change-type-${idx}`}
-                            className="block text-[11px] text-slate-500 mb-1"
-                          >
-                            Value Type
-                          </label>
-                          <select
-                            id={`change-type-${idx}`}
-                            value={ch.value_type ?? 'string'}
-                            onChange={(e) =>
-                              updateChange(idx, {
-                                value_type: e.target.value,
-                                value: coerceMutationValue(
-                                  String(ch.value ?? ''),
-                                  e.target.value,
-                                ),
-                              })
-                            }
-                            className="w-full px-2 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
-                          >
-                            {GNMI_VALUE_TYPES.map((vt) => (
-                              <option key={vt} value={vt}>
-                                {vt}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      )}
-                    </div>
-
-                    <div>
-                      <label
-                        htmlFor={`change-path-${idx}`}
-                        className="block text-[11px] text-slate-500 mb-1"
-                      >
-                        Target Path (wildcards disallowed)
-                      </label>
-                      <input
-                        id={`change-path-${idx}`}
-                        type="text"
-                        value={ch.path}
-                        onChange={(e) =>
-                          updateChange(idx, { path: e.target.value })
-                        }
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
-                      />
-                    </div>
-
-                    {!isDelete && (
-                      <div>
-                        <label
-                          htmlFor={`change-val-${idx}`}
-                          className="block text-[11px] text-slate-500 mb-1"
-                        >
-                          Value
-                        </label>
-                        <input
-                          id={`change-val-${idx}`}
-                          type="text"
-                          value={
-                            ch.value === undefined || ch.value === null
-                              ? ''
-                              : String(ch.value)
-                          }
-                          onChange={(e) =>
-                            updateChange(idx, {
-                              value: coerceMutationValue(
-                                e.target.value,
-                                ch.value_type,
-                              ),
-                            })
-                          }
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
-                        />
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          <MutationChangesEditor
+            protocol={protocol}
+            changes={changes}
+            onChangeList={(next) => onChange({ ...step, changes: next })}
+          />
 
           {protocol === 'gnmi' && (
             <div>
@@ -504,7 +634,40 @@ export function StepEditor({
         typeof options.default_operation === 'string'
           ? options.default_operation
           : 'merge';
+      const testOp =
+        typeof options.test_option === 'string' ? options.test_option : '';
+      const errOp =
+        typeof options.error_option === 'string'
+          ? options.error_option
+          : 'stop-on-error';
       const commitOnEdit = Boolean(options.commit ?? false);
+      const lockTarget = Boolean(options.lock_target ?? false);
+      const validateCand = Boolean(options.validate_candidate ?? false);
+      const confirmed = Boolean(options.confirmed ?? false);
+      const confirmTimeout = Number(options.confirm_timeout ?? 60);
+
+      const handleSwitchToXml = () => {
+        if (editPayloadMode === 'xml') return;
+        const { changes: _removed, ...rest } = step;
+        onChange({
+          ...rest,
+          xml_payload: step.xml_payload ?? lastXmlDraftRef.current,
+        });
+        setEditPayloadMode('xml');
+      };
+
+      const handleSwitchToChanges = () => {
+        if (editPayloadMode === 'changes') return;
+        if (typeof step.xml_payload === 'string' && step.xml_payload.length > 0) {
+          lastXmlDraftRef.current = step.xml_payload;
+        }
+        const { xml_payload: _removed, ...rest } = step;
+        onChange({
+          ...rest,
+          changes: step.changes ?? [],
+        });
+        setEditPayloadMode('changes');
+      };
 
       return (
         <div className="space-y-3">
@@ -529,6 +692,7 @@ export function StepEditor({
               >
                 <option value="candidate">candidate</option>
                 <option value="running">running</option>
+                <option value="startup">startup</option>
               </select>
             </div>
             <div>
@@ -551,46 +715,219 @@ export function StepEditor({
                 <option value="none">none</option>
               </select>
             </div>
-          </div>
 
-          <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-700 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={commitOnEdit}
-              onChange={(e) => updateOptions({ commit: e.target.checked })}
-              className="mt-0.5 rounded accent-cyan-600"
-            />
-            <div className="text-xs">
-              <div className="font-medium">
-                Auto-commit immediately (<code>options.commit</code>)
-              </div>
-              <div className="text-[11px] text-slate-500">
-                Keep unchecked (<code>false</code>) in staged candidate pipelines
-                using separate <code>validate</code> / <code>commit</code> steps.
-              </div>
+            <div>
+              <label
+                htmlFor="edit-test-option"
+                className="block text-[11px] text-slate-500 mb-1"
+              >
+                Test Option (<code>test_option</code>)
+              </label>
+              <select
+                id="edit-test-option"
+                value={testOp}
+                onChange={(e) =>
+                  updateOptions({ test_option: e.target.value || undefined })
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+              >
+                <option value="">Server default</option>
+                <option value="test-then-set">test-then-set</option>
+                <option value="set">set</option>
+                <option value="test-only">test-only</option>
+              </select>
             </div>
-          </label>
 
-          <div>
-            <label
-              htmlFor="edit-xml-payload"
-              className="block text-[11px] text-slate-500 mb-1"
-            >
-              XML Config Payload (<code>&lt;config&gt;</code>)
-            </label>
-            <textarea
-              id="edit-xml-payload"
-              rows={5}
-              value={step.xml_payload ?? ''}
-              onChange={(e) =>
-                onChange({
-                  ...step,
-                  xml_payload: e.target.value,
-                })
-              }
-              className="term-surface w-full p-2.5 rounded-xl bg-term text-cyan-300 border border-slate-800 font-mono text-[11px] focus:outline-none focus:ring-2 focus:ring-cyan-500"
-            />
+            <div>
+              <label
+                htmlFor="edit-error-option"
+                className="block text-[11px] text-slate-500 mb-1"
+              >
+                Error Option (<code>error_option</code>)
+              </label>
+              <select
+                id="edit-error-option"
+                value={errOp}
+                onChange={(e) => updateOptions({ error_option: e.target.value })}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+              >
+                <option value="stop-on-error">stop-on-error</option>
+                <option value="continue-on-error">continue-on-error</option>
+                <option value="rollback-on-error">rollback-on-error</option>
+              </select>
+            </div>
           </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <label className="flex items-center gap-2 p-2 rounded-xl bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={commitOnEdit}
+                onChange={(e) => updateOptions({ commit: e.target.checked })}
+                className="rounded accent-cyan-600"
+              />
+              <span>Auto-commit</span>
+            </label>
+            <label className="flex items-center gap-2 p-2 rounded-xl bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={lockTarget}
+                onChange={(e) => updateOptions({ lock_target: e.target.checked })}
+                className="rounded accent-cyan-600"
+              />
+              <span>Lock target</span>
+            </label>
+            <label className="flex items-center gap-2 p-2 rounded-xl bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={validateCand}
+                onChange={(e) =>
+                  updateOptions({ validate_candidate: e.target.checked })
+                }
+                className="rounded accent-cyan-600"
+              />
+              <span>Validate candidate</span>
+            </label>
+          </div>
+
+          {commitOnEdit && (
+            <div className="p-2.5 rounded-xl bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-700 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="flex items-center gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmed}
+                  onChange={(e) =>
+                    updateOptions({
+                      confirmed: e.target.checked,
+                      confirm_timeout: e.target.checked
+                        ? confirmTimeout || 60
+                        : undefined,
+                    })
+                  }
+                  className="rounded accent-cyan-600"
+                />
+                <span>Confirmed commit</span>
+              </label>
+              {confirmed && (
+                <div>
+                  <label
+                    htmlFor="edit-confirm-timeout"
+                    className="block text-[10px] text-slate-500 mb-0.5"
+                  >
+                    Confirm Timeout (sec)
+                  </label>
+                  <input
+                    id="edit-confirm-timeout"
+                    type="number"
+                    min={1}
+                    value={confirmTimeout}
+                    onChange={(e) =>
+                      updateOptions({
+                        confirm_timeout: Math.max(1, Number(e.target.value) || 60),
+                      })
+                    }
+                    className="w-full px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-mono"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <span className="text-[11px] font-medium text-slate-500">
+              Payload Mode
+            </span>
+            <div
+              role="group"
+              aria-label="Edit Config Payload Mode"
+              className="inline-flex rounded-lg bg-slate-200/70 dark:bg-slate-800 p-0.5 text-[11px]"
+            >
+              <button
+                type="button"
+                onClick={handleSwitchToXml}
+                aria-pressed={editPayloadMode === 'xml'}
+                className={`px-2.5 py-1 rounded-md font-semibold ${
+                  editPayloadMode === 'xml'
+                    ? 'bg-surface dark:bg-slate-900 text-cyan-600 dark:text-cyan-400 shadow-xs'
+                    : 'text-slate-500'
+                }`}
+              >
+                XML &lt;config&gt;
+              </button>
+              <button
+                type="button"
+                onClick={handleSwitchToChanges}
+                aria-pressed={editPayloadMode === 'changes'}
+                className={`px-2.5 py-1 rounded-md font-semibold ${
+                  editPayloadMode === 'changes'
+                    ? 'bg-surface dark:bg-slate-900 text-cyan-600 dark:text-cyan-400 shadow-xs'
+                    : 'text-slate-500'
+                }`}
+              >
+                Structured Changes
+              </button>
+            </div>
+          </div>
+
+          {editPayloadMode === 'xml' ? (
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                <label
+                  htmlFor="edit-xml-payload"
+                  className="block text-[11px] text-slate-500"
+                >
+                  XML Config Payload (<code>&lt;config&gt;</code>)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      lastXmlDraftRef.current = NETCONF_XML_TEMPLATES.interfaceMtu;
+                      onChange({
+                        ...step,
+                        xml_payload: NETCONF_XML_TEMPLATES.interfaceMtu,
+                      });
+                    }}
+                    className="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-[10px] font-mono hover:bg-cyan-500/20"
+                  >
+                    + Interface MTU XML
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      lastXmlDraftRef.current = NETCONF_XML_TEMPLATES.hostname;
+                      onChange({
+                        ...step,
+                        xml_payload: NETCONF_XML_TEMPLATES.hostname,
+                      });
+                    }}
+                    className="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-[10px] font-mono hover:bg-cyan-500/20"
+                  >
+                    + Hostname XML
+                  </button>
+                </div>
+              </div>
+              <textarea
+                id="edit-xml-payload"
+                rows={isFloating ? 11 : 5}
+                value={step.xml_payload ?? ''}
+                onChange={(e) => {
+                  lastXmlDraftRef.current = e.target.value;
+                  onChange({
+                    ...step,
+                    xml_payload: e.target.value,
+                  });
+                }}
+                className="term-surface w-full p-2.5 rounded-xl bg-term text-cyan-300 border border-slate-800 font-mono text-[11px] focus:outline-none focus:ring-2 focus:ring-cyan-500"
+              />
+            </div>
+          ) : (
+            <MutationChangesEditor
+              protocol="netconf"
+              changes={step.changes ?? []}
+              onChangeList={(next) => onChange({ ...step, changes: next })}
+            />
+          )}
         </div>
       );
     }
@@ -838,17 +1175,101 @@ export function StepEditor({
   };
 
   return (
-    <div className="md:col-span-7 p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 space-y-3">
-      <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-2">
+    <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 space-y-3">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-700 pb-2">
         <div className="text-xs font-bold font-mono">
           Step #{stepIndex + 1}:{' '}
           <span className="text-cyan-600 dark:text-cyan-400">{step.op_type}</span>
         </div>
-        <span className="text-[10px] font-mono text-slate-400 uppercase">
-          {protocol}
-        </span>
+        <div className="flex items-center gap-2">
+          <span
+            className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold uppercase border ${
+              protocol === 'netconf'
+                ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30'
+                : 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30'
+            }`}
+          >
+            {protocol}
+          </span>
+          {onPopOut && !isFloating && (
+            <button
+              type="button"
+              onClick={onPopOut}
+              aria-label="Pop Out Editor"
+              title="Open floating RPC editor window"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-cyan-500/40 text-[10px] font-semibold text-cyan-700 dark:text-cyan-300 transition-colors"
+            >
+              <Maximize2 className="w-3 h-3" aria-hidden="true" />
+              <span>Pop Out Editor</span>
+            </button>
+          )}
+        </div>
       </div>
+
       {renderFields()}
+
+      <div className="pt-2 border-t border-slate-200/80 dark:border-slate-700/80 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <label
+              htmlFor="step-op-id-input"
+              className="text-[11px] text-slate-500"
+            >
+              Step ID (<code>op_id</code>):
+            </label>
+            <input
+              id="step-op-id-input"
+              type="text"
+              value={step.op_id ?? ''}
+              onChange={(e) =>
+                onChange({ ...step, op_id: e.target.value || null })
+              }
+              placeholder="optional-id"
+              className="px-2 py-1 rounded-lg bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-mono w-36"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowAdvancedOpts((prev) => !prev)}
+            aria-expanded={showAdvancedOpts}
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-cyan-600 dark:hover:text-cyan-400"
+          >
+            {showAdvancedOpts ? (
+              <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+            <span>Advanced Options (JSON)</span>
+          </button>
+        </div>
+
+        {showAdvancedOpts && (
+          <div className="space-y-1.5">
+            <textarea
+              aria-label="Advanced step options JSON"
+              rows={4}
+              value={rawOptsDraft}
+              onChange={(e) => setRawOptsDraft(e.target.value)}
+              className="term-surface w-full p-2 rounded-lg bg-term text-emerald-300 border border-slate-800 font-mono text-[11px]"
+            />
+            {rawOptsError && (
+              <div role="alert" className="text-[11px] text-rose-500">
+                {rawOptsError}
+              </div>
+            )}
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={applyRawOptions}
+                className="px-2.5 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-semibold"
+              >
+                Apply JSON Options
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

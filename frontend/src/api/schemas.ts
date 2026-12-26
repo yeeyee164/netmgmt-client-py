@@ -1,6 +1,10 @@
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiRequest } from './client';
 import type {
+  DeviceSchemaSummarySchema,
+  NetconfDiscoverModelsResponseSchema,
+  NetconfFetchModelsRequestSchema,
+  NetconfFetchModelsResponseSchema,
   SchemaModuleSchema,
   SchemaProfileSummarySchema,
   SchemaStatisticsResponseSchema,
@@ -18,6 +22,10 @@ export const schemaKeys = {
     [...schemaKeys.all, 'profile-modules', profileId] as const,
   tree: (profileId: string, module?: string, maxDepth?: number) =>
     [...schemaKeys.all, 'tree', profileId, module ?? '', maxDepth ?? ''] as const,
+  deviceProfile: (deviceId: string) =>
+    [...schemaKeys.all, 'device-profile', deviceId] as const,
+  netconfModels: (deviceId: string) =>
+    [...schemaKeys.all, 'netconf-models', deviceId] as const,
 };
 
 export function useSchemaModules() {
@@ -83,5 +91,54 @@ export function useValidateSchema() {
         method: 'POST',
         json: payload,
       }),
+  });
+}
+
+export function useDeviceSchemaSummary(deviceId: string | null | undefined) {
+  return useQuery({
+    queryKey: schemaKeys.deviceProfile(deviceId ?? ''),
+    queryFn: () =>
+      apiRequest<DeviceSchemaSummarySchema>(
+        `/api/v1/schemas/devices/${encodeURIComponent(deviceId ?? '')}/profile`,
+      ),
+    enabled: Boolean(deviceId),
+  });
+}
+
+export function useNetconfModels(
+  deviceId: string | null | undefined,
+  options?: { refresh?: boolean; enabled?: boolean },
+) {
+  const refresh = options?.refresh ?? true;
+  return useQuery({
+    queryKey: [...schemaKeys.netconfModels(deviceId ?? ''), refresh] as const,
+    queryFn: () =>
+      apiRequest<NetconfDiscoverModelsResponseSchema>(
+        `/api/v1/schemas/netconf/${encodeURIComponent(deviceId ?? '')}/models`,
+        {
+          params: { refresh },
+        },
+      ),
+    enabled: Boolean(deviceId) && (options?.enabled ?? false),
+  });
+}
+
+export function useFetchNetconfModels() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (params: {
+      deviceId: string;
+      payload: NetconfFetchModelsRequestSchema;
+    }) =>
+      apiRequest<NetconfFetchModelsResponseSchema>(
+        `/api/v1/schemas/netconf/${encodeURIComponent(params.deviceId)}/fetch`,
+        {
+          method: 'POST',
+          json: params.payload,
+        },
+      ),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: schemaKeys.all });
+    },
   });
 }

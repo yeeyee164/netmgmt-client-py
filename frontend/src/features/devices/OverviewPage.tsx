@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { KeyRound, Plus, Server } from 'lucide-react';
+import { KeyRound, Plus, Server, Upload } from 'lucide-react';
 import { ApiError } from '../../api/client';
 import { useDeleteDevice, useDevices } from '../../api/devices';
 import { useExecuteOperation } from '../../api/operations';
@@ -12,10 +12,13 @@ import type {
 import { useOptionalToast } from '../../components/ToastProvider';
 import { AuditLogTable } from './AuditLogTable';
 import { DeviceCard } from './DeviceCard';
+import { ImportDevicesModal } from './ImportDevicesModal';
 import { KpiStrip } from './KpiStrip';
 import { RegisterDeviceModal } from './RegisterDeviceModal';
 import {
+  buildBoundedJsonPreview,
   formatTimeStampNow,
+  summarizeStepResults,
   useDeviceObservations,
   useSessionAuditLog,
   type AuditLogEntry,
@@ -25,17 +28,20 @@ export interface OverviewPageProps {
   onOpenWorkbench: (device: DeviceProfileResponseSchema) => void;
   onReplayAudit: (entry: AuditLogEntry) => void;
   onOpenConnectionSettings: () => void;
+  onGatherYang?: (device: DeviceProfileResponseSchema) => void;
 }
 
 export function OverviewPage({
   onOpenWorkbench,
   onReplayAudit,
   onOpenConnectionSettings,
+  onGatherYang,
 }: OverviewPageProps) {
   const toast = useOptionalToast();
   const [protoFilter, setProtoFilter] = useState<'all' | ProtocolLiteral>('all');
   const [pollIntervalMs, setPollIntervalMs] = useState<number | false>(15000);
   const [registerModalOpen, setRegisterModalOpen] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
   const [testingDeviceId, setTestingDeviceId] = useState<string | null>(null);
   const [deletingDeviceId, setDeletingDeviceId] = useState<string | null>(null);
 
@@ -98,6 +104,11 @@ export function OverviewPage({
         status: result.success ? 'OK' : 'ERROR',
         latencyMs: rtt,
         errorMessage: result.error_summary,
+        errorCode: result.error_code,
+        source: 'test_caps',
+        stepResults: summarizeStepResults(result.results),
+        responsePreview: buildBoundedJsonPreview(result, 16384),
+        executionStats: result.stats,
         steps,
       });
 
@@ -135,6 +146,20 @@ export function OverviewPage({
         status: 'ERROR',
         latencyMs: rtt,
         errorMessage: message,
+        errorCode: err instanceof ApiError ? err.errorCode : null,
+        source: 'test_caps',
+        responsePreview:
+          err instanceof ApiError
+            ? buildBoundedJsonPreview(
+                {
+                  status: err.status,
+                  error_code: err.errorCode,
+                  message: err.message,
+                  target: err.target,
+                },
+                4096,
+              )
+            : null,
         steps,
       });
 
@@ -227,6 +252,14 @@ export function OverviewPage({
             </select>
             <button
               type="button"
+              onClick={() => setImportModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-xs font-semibold transition-colors"
+            >
+              <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Import Config</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setRegisterModalOpen(true)}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold shadow-sm transition-colors"
             >
@@ -273,6 +306,7 @@ export function OverviewPage({
                 isDeleting={deletingDeviceId === device.device_id}
                 onTestCaps={handleTestCaps}
                 onOpenWorkbench={onOpenWorkbench}
+                onGatherYang={onGatherYang}
                 onDelete={handleDelete}
               />
             ))}
@@ -289,6 +323,11 @@ export function OverviewPage({
       <RegisterDeviceModal
         open={registerModalOpen}
         onClose={() => setRegisterModalOpen(false)}
+      />
+
+      <ImportDevicesModal
+        open={importModalOpen}
+        onClose={() => setImportModalOpen(false)}
       />
     </section>
   );

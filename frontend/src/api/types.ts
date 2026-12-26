@@ -104,6 +104,19 @@ export interface DeviceProfileResponseSchema {
   gnmi_target_name: string | null;
 }
 
+export interface DeviceImportRequestSchema {
+  content?: string | null;
+  filename?: string;
+  server_file_path?: string | null;
+  replace_existing?: boolean;
+}
+
+export interface DeviceImportResponseSchema {
+  imported_count: number;
+  devices: DeviceProfileResponseSchema[];
+  skipped: string[];
+}
+
 // --- Stats schemas (api/schemas/stats.py) ---
 
 export interface LatencySummarySchema {
@@ -417,10 +430,70 @@ export interface SchemaValidateResponseSchema {
 
 export interface SchemaProfileSummarySchema {
   profile_id: string;
+  display_name?: string | null;
+  source_kind?: string | null;
   content_id: string | null;
   module_count: number;
+  declared_module_count?: number;
+  device_keys?: string[];
   created_at: string | null;
   updated_at: string | null;
+}
+
+export interface DeviceSchemaSummarySchema {
+  device_id: string;
+  target: string;
+  protocol: string;
+  active_profile_id: string | null;
+  supported_models_count: number;
+  cached_models_count: number;
+}
+
+export interface NetconfSupportedModelSchema {
+  name: string;
+  revision: string | null;
+  namespace: string | null;
+  features: string[];
+  cached: boolean;
+  cached_revision: string | null;
+  source: string | null;
+  last_seen: string | null;
+}
+
+export interface NetconfDiscoverModelsResponseSchema {
+  device_id: string;
+  target: string;
+  profile_id: string;
+  capabilities_count: number;
+  total_models: number;
+  cached_count: number;
+  models: NetconfSupportedModelSchema[];
+}
+
+export interface NetconfModelSelectionSchema {
+  name: string;
+  revision?: string | null;
+}
+
+export interface NetconfFetchModelsRequestSchema {
+  models: NetconfModelSelectionSchema[];
+  target_profile_dir?: string | null;
+}
+
+export interface NetconfFetchItemResultSchema {
+  name: string;
+  revision: string | null;
+  success: boolean;
+  error: string | null;
+}
+
+export interface NetconfFetchModelsResponseSchema {
+  device_id: string;
+  target: string;
+  profile_id: string;
+  fetched_count: number;
+  failed_count: number;
+  results: NetconfFetchItemResultSchema[];
 }
 
 export interface SchemaTreeNodeSchema {

@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useState } from 'react';
@@ -9,6 +9,7 @@ import type {
 } from '../../api/types';
 import { ToastProvider } from '../../components/ToastProvider';
 import { resetSessionAuditStoreForTests } from '../devices/sessionStore';
+import { resetWorkbenchStoreForTests } from './workbenchStore';
 import { WorkbenchPage } from './WorkbenchPage';
 
 const DEVICES: DeviceProfileResponseSchema[] = [
@@ -48,7 +49,10 @@ const DEVICES: DeviceProfileResponseSchema[] = [
   },
 ];
 
-function renderWorkbench(initialTarget = 'srlinux-spine-01') {
+function renderWorkbench(
+  initialTarget = 'srlinux-spine-01',
+  onOpenSchemaProfile = vi.fn(),
+) {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
@@ -65,22 +69,27 @@ function renderWorkbench(initialTarget = 'srlinux-spine-01') {
         onSelectTarget={setTarget}
         queuedWorkbench={null}
         onConsumedQueuedWorkbench={vi.fn()}
+        onOpenSchemaProfile={onOpenSchemaProfile}
       />
     );
   }
 
-  return render(
-    <QueryClientProvider client={client}>
-      <ToastProvider>
-        <Harness />
-      </ToastProvider>
-    </QueryClientProvider>,
-  );
+  return {
+    onOpenSchemaProfile,
+    ...render(
+      <QueryClientProvider client={client}>
+        <ToastProvider>
+          <Harness />
+        </ToastProvider>
+      </QueryClientProvider>,
+    ),
+  };
 }
 
 describe('WorkbenchPage', () => {
   beforeEach(() => {
     resetSessionAuditStoreForTests();
+    resetWorkbenchStoreForTests();
     vi.restoreAllMocks();
   });
 
@@ -252,5 +261,231 @@ describe('WorkbenchPage', () => {
           init?.method === 'POST',
       ),
     ).toBe(true);
+  });
+
+  it('persists Saved Pipelines CRUD & Workbench draft across unmounts, opens Floating RPC Editor, and inspects YANG Profile', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/v1/sessions') {
+        return new Response('[]', {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url === '/api/v1/schemas/profiles') {
+        return new Response(
+          JSON.stringify([
+            {
+              profile_id: 'dir:openconfig-demo',
+              display_name: 'openconfig-demo',
+              source_kind: 'directory',
+              content_id: null,
+              module_count: 1,
+              declared_module_count: 1,
+              device_keys: [],
+              created_at: null,
+              updated_at: null,
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('/api/v1/schemas/devices/')) {
+        return new Response(
+          JSON.stringify({
+            device_id: 'srlinux-spine-01',
+            target: '172.20.20.2:57400',
+            protocol: 'gnmi',
+            active_profile_id: 'dir:openconfig-demo',
+            supported_models_count: 1,
+            cached_models_count: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/schemas/profiles/dir%3Aopenconfig-demo/modules')) {
+        return new Response(
+          JSON.stringify([{ name: 'openconfig-interfaces', revision: '2024-04-04' }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/schemas/profiles/dir%3Aopenconfig-demo/tree')) {
+        return new Response(
+          JSON.stringify({
+            profile_id: 'dir:openconfig-demo',
+            module_count: 1,
+            nodes: [
+              {
+                id: 'mod:openconfig-interfaces',
+                name: 'openconfig-interfaces',
+                module: 'openconfig-interfaces',
+                kind: 'module',
+                path: '/openconfig-interfaces',
+                config: true,
+                type: 'module',
+                constraint: null,
+                description: null,
+                keys: [],
+                children: [],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { unmount, onOpenSchemaProfile } = renderWorkbench('srlinux-spine-01');
+
+    // Save a new custom pipeline in Saved Pipelines
+    const sidebar = screen.getByRole('complementary', { name: 'Saved Pipelines' });
+    await user.click(within(sidebar).getByRole('button', { name: /save new pipeline/i }));
+    await user.type(within(sidebar).getByLabelText(/new pipeline name/i), 'My Custom Check');
+    await user.click(within(sidebar).getByRole('button', { name: /^save pipeline$/i }));
+    expect(within(sidebar).getByText('My Custom Check')).toBeInTheDocument();
+
+    // Open Floating RPC Editor via Pop Out Editor
+    await user.click(screen.getByRole('button', { name: /^pop out editor$/i }));
+    const floatingDialog = await screen.findByRole('dialog', {
+      name: /floating rpc editor/i,
+    });
+    expect(floatingDialog).toBeInTheDocument();
+    await user.click(
+      within(floatingDialog).getByRole('button', { name: /close floating rpc editor/i }),
+    );
+    expect(
+      screen.queryByRole('dialog', { name: /floating rpc editor/i }),
+    ).not.toBeInTheDocument();
+
+    // Inspect YANG Profile & open in YANG Explorer
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: /inspect yang profile/i }),
+      ).toBeEnabled();
+    });
+    await user.click(screen.getByRole('button', { name: /inspect yang profile/i }));
+    const inspectorDialog = await screen.findByRole('dialog', {
+      name: /yang profile inspector/i,
+    });
+    expect(
+      await within(inspectorDialog).findByText(/openconfig-interfaces@2024-04-04/i),
+    ).toBeInTheDocument();
+    await user.click(
+      within(inspectorDialog).getByRole('button', { name: /open in yang explorer/i }),
+    );
+    expect(onOpenSchemaProfile).toHaveBeenCalledWith('dir:openconfig-demo');
+
+    // Switch protocol to NETCONF, unmount, and verify Saved Pipeline & draft persist on remount
+    await user.click(screen.getByRole('button', { name: 'NETCONF' }));
+    unmount();
+
+    renderWorkbench('srlinux-spine-01');
+    const remountedSidebar = screen.getByRole('complementary', { name: 'Saved Pipelines' });
+    expect(within(remountedSidebar).getByText('My Custom Check')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'NETCONF' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+  });
+
+  it('saves and sequentially executes mixed GNMI+NETCONF pipelines across dual targets without wiping steps', async () => {
+    const user = userEvent.setup();
+    const sentPayloads: Array<Record<string, unknown>> = [];
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/v1/sessions') {
+          return new Response('[]', {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/v1/operations/execute' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as {
+            protocol: string;
+            device_id: string;
+            operations: Array<{ op_type: string }>;
+          };
+          sentPayloads.push(body);
+          return new Response(
+            JSON.stringify({
+              target:
+                body.protocol === 'gnmi'
+                  ? '172.20.20.2:57400'
+                  : '172.20.20.5:830',
+              protocol: body.protocol,
+              success: true,
+              results: body.operations.map((op) => ({
+                op_type: op.op_type,
+                op_id: null,
+                success: true,
+                data: { ok: true },
+                error: null,
+                error_code: null,
+              })),
+              error_summary: null,
+              error_code: null,
+              execution_time_ms: 15,
+              stats: null,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    renderWorkbench('srlinux-spine-01');
+
+    // Switch tab to NETCONF without wiping existing gNMI steps, then add a NETCONF lock step
+    await user.click(screen.getByRole('button', { name: 'NETCONF' }));
+    const sidebar = screen.getByRole('complementary', { name: 'Saved Pipelines' });
+    await user.click(within(sidebar).getByRole('button', { name: /^\+ lock$/i }));
+
+    expect(screen.getByTestId('ordered-steps-protocol-badge')).toHaveTextContent(
+      'GNMI+NETCONF',
+    );
+    expect(screen.getByTestId('mixed-pipeline-badge')).toHaveTextContent(
+      'GNMI+NETCONF',
+    );
+    expect(screen.getByLabelText(/gnmi target/i)).toHaveValue('srlinux-spine-01');
+    expect(screen.getByLabelText(/netconf target/i)).toHaveValue('ocnos-pe-01');
+
+    // Save pipeline while on NETCONF tab -> badge must still derive GNMI+NETCONF
+    await user.click(within(sidebar).getByRole('button', { name: /save new pipeline/i }));
+    await user.type(within(sidebar).getByLabelText(/new pipeline name/i), 'Hybrid Ops');
+    await user.click(within(sidebar).getByRole('button', { name: /^save pipeline$/i }));
+    const hybridCard = within(sidebar)
+      .getByText('Hybrid Ops')
+      .closest('button') as HTMLElement;
+    expect(within(hybridCard).getByText('GNMI+NETCONF')).toBeInTheDocument();
+
+    // Execute mixed pipeline -> dispatches 2 sequential requests with strict schemas
+    await user.click(screen.getByRole('button', { name: /run pipeline/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('response-status-pill')).toHaveTextContent(
+        '200 OK',
+      );
+    });
+
+    expect(sentPayloads).toHaveLength(2);
+    expect(sentPayloads[0]).toMatchObject({
+      device_id: 'srlinux-spine-01',
+      protocol: 'gnmi',
+    });
+    expect(sentPayloads[1]).toMatchObject({
+      device_id: 'ocnos-pe-01',
+      protocol: 'netconf',
+    });
+    for (const payload of sentPayloads) {
+      for (const op of payload.operations as Array<Record<string, unknown>>) {
+        expect('protocol' in op).toBe(false);
+      }
+    }
   });
 });

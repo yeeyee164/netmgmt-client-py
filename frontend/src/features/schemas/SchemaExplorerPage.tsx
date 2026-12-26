@@ -1,20 +1,37 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Database, Search } from 'lucide-react';
+import { Database, Download, RefreshCw, Search } from 'lucide-react';
 import {
   useSchemaProfiles,
   useSchemaStatistics,
   useSchemaTree,
 } from '../../api/schemas';
-import type { SchemaTreeNodeSchema } from '../../api/types';
+import type {
+  DeviceProfileResponseSchema,
+  SchemaTreeNodeSchema,
+} from '../../api/types';
+import { ResizableSplit } from '../../components/ResizableSplit';
+import { NetconfYangGathererModal } from './NetconfYangGathererModal';
 import { NodeInspector } from './NodeInspector';
 import { YangTree } from './YangTree';
 
 export interface SchemaExplorerPageProps {
   selectedTargetId: string;
+  devices?: DeviceProfileResponseSchema[];
+  queuedProfileId?: string | null;
+  onConsumedQueuedProfileId?: () => void;
+  queuedGatherDeviceId?: string | null;
+  onConsumedGatherDeviceId?: () => void;
   onSendGet: (path: string) => void;
   onSendSet: (path: string, value: string, valueType: string | null) => void;
   onSubscribe: (path: string) => void;
 }
+
+const SOURCE_KIND_LABELS: Record<string, string> = {
+  device_view: 'Device View',
+  directory: 'Directory',
+  cached: 'Shared Cache',
+  db_profile: 'DB Profile',
+};
 
 function findNodeById(
   nodes: SchemaTreeNodeSchema[],
@@ -49,6 +66,11 @@ function collectDefaultExpanded(
 
 export function SchemaExplorerPage({
   selectedTargetId,
+  devices = [],
+  queuedProfileId = null,
+  onConsumedQueuedProfileId,
+  queuedGatherDeviceId = null,
+  onConsumedGatherDeviceId,
   onSendGet,
   onSendSet,
   onSubscribe,
@@ -62,10 +84,37 @@ export function SchemaExplorerPage({
   );
 
   const [selectedProfileId, setSelectedProfileId] = useState<string>('');
+  const [pendingProfileId, setPendingProfileId] = useState<string | null>(null);
+  const [gathererOpen, setGathererOpen] = useState(false);
+  const [gathererInitialDeviceId, setGathererInitialDeviceId] = useState<
+    string | null
+  >(null);
   const [rawSearch, setRawSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (queuedGatherDeviceId) {
+      setGathererInitialDeviceId(queuedGatherDeviceId);
+      setGathererOpen(true);
+      onConsumedGatherDeviceId?.();
+    }
+  }, [queuedGatherDeviceId, onConsumedGatherDeviceId]);
+
+  useEffect(() => {
+    if (queuedProfileId && profiles.some((p) => p.profile_id === queuedProfileId)) {
+      setSelectedProfileId(queuedProfileId);
+      onConsumedQueuedProfileId?.();
+    }
+  }, [queuedProfileId, profiles, onConsumedQueuedProfileId]);
+
+  useEffect(() => {
+    if (pendingProfileId && profiles.some((p) => p.profile_id === pendingProfileId)) {
+      setSelectedProfileId(pendingProfileId);
+      setPendingProfileId(null);
+    }
+  }, [pendingProfileId, profiles]);
 
   useEffect(() => {
     if (profiles.length > 0 && !profiles.some((p) => p.profile_id === selectedProfileId)) {
@@ -109,6 +158,24 @@ export function SchemaExplorerPage({
       0,
   );
 
+  const selectedProfile = useMemo(
+    () => profiles.find((p) => p.profile_id === selectedProfileId) ?? null,
+    [profiles, selectedProfileId],
+  );
+
+  const handleRefreshSchemas = () => {
+    void profilesQuery.refetch();
+    void statsQuery.refetch();
+    if (selectedProfileId) {
+      void treeQuery.refetch();
+    }
+  };
+
+  const handleOpenGatherer = () => {
+    setGathererInitialDeviceId(selectedTargetId || null);
+    setGathererOpen(true);
+  };
+
   const handleToggleExpand = (nodeId: string) => {
     setExpandedIds((prev) => ({
       ...prev,
@@ -139,7 +206,7 @@ export function SchemaExplorerPage({
               ) : (
                 profiles.map((prof) => (
                   <option key={prof.profile_id} value={prof.profile_id}>
-                    {prof.profile_id} ({prof.module_count} modules)
+                    {prof.display_name || prof.profile_id} ({prof.module_count} modules)
                   </option>
                 ))
               )}
@@ -149,6 +216,39 @@ export function SchemaExplorerPage({
           <span className="px-2.5 py-1 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[11px] font-mono border border-emerald-500/30">
             {cachedModuleCount} cached modules
           </span>
+
+          {selectedProfile?.source_kind && (
+            <span className="px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-mono border border-slate-200 dark:border-slate-700">
+              {SOURCE_KIND_LABELS[selectedProfile.source_kind] ??
+                selectedProfile.source_kind}
+            </span>
+          )}
+
+          <button
+            type="button"
+            aria-label="Refresh YANG profiles"
+            onClick={handleRefreshSchemas}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-xs font-medium transition-colors"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${
+                profilesQuery.isFetching || treeQuery.isFetching
+                  ? 'animate-spin'
+                  : ''
+              }`}
+              aria-hidden="true"
+            />
+            <span>Refresh</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenGatherer}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-sm transition-colors"
+          >
+            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Gather NETCONF YANG</span>
+          </button>
         </div>
 
         <div className="relative w-full sm:w-72">
@@ -171,52 +271,69 @@ export function SchemaExplorerPage({
       </div>
 
       {profiles.length === 0 && !profilesQuery.isLoading ? (
-        <div className="p-8 rounded-2xl bg-surface dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 text-center space-y-2">
+        <div className="p-8 rounded-2xl bg-surface dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-700 text-center space-y-3">
           <Database className="w-6 h-6 mx-auto text-slate-400" aria-hidden="true" />
           <div className="text-xs font-semibold">No YANG Schema Profiles Cached</div>
           <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-            Run a schema-enabled operation or pre-load a YANG directory into{' '}
-            <code>SchemaManager</code> to populate schema profiles for interactive
-            tree browsing.
+            Run a schema-enabled operation, place YANG files in a profile
+            directory, or gather supported modules directly from a NETCONF target
+            using <code>&lt;hello&gt;</code> &amp; <code>&lt;get-schema&gt;</code>.
           </p>
+          <div>
+            <button
+              type="button"
+              onClick={handleOpenGatherer}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-sm transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Gather NETCONF YANG Models</span>
+            </button>
+          </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-5 rounded-2xl bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col">
-            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                YANG Module Tree
-              </h3>
-              <div className="flex items-center gap-2 text-[10px] font-mono">
-                <span className="text-emerald-500">rw = config</span>
-                <span className="text-slate-400">ro = state</span>
+        <ResizableSplit
+          direction="horizontal"
+          storageKey="netmgmt_schema_split"
+          defaultRatio={0.42}
+          minRatio={0.22}
+          maxRatio={0.72}
+          separatorLabel="Resize YANG Tree and Node Inspector"
+          first={
+            <div className="h-full rounded-2xl bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  YANG Module Tree
+                </h3>
+                <div className="flex items-center gap-2 text-[10px] font-mono">
+                  <span className="text-emerald-500">rw = config</span>
+                  <span className="text-slate-400">ro = state</span>
+                </div>
               </div>
+
+              {profilesQuery.isLoading ||
+              treeQuery.isLoading ||
+              (profiles.length > 0 && !selectedProfileId) ? (
+                <div className="p-4 space-y-2">
+                  {[1, 2, 3, 4].map((i) => (
+                    <div
+                      key={i}
+                      className="h-6 rounded-lg bg-slate-100 dark:bg-slate-800 animate-pulse"
+                    />
+                  ))}
+                </div>
+              ) : (
+                <YangTree
+                  nodes={treeNodes}
+                  selectedNodeId={selectedNode?.id ?? null}
+                  expandedIds={expandedIds}
+                  searchQuery={debouncedSearch}
+                  onToggleExpand={handleToggleExpand}
+                  onSelectNode={(n) => setSelectedNodeId(n.id)}
+                />
+              )}
             </div>
-
-            {profilesQuery.isLoading ||
-            treeQuery.isLoading ||
-            (profiles.length > 0 && !selectedProfileId) ? (
-              <div className="p-4 space-y-2">
-                {[1, 2, 3, 4].map((i) => (
-                  <div
-                    key={i}
-                    className="h-6 rounded-lg bg-slate-100 dark:bg-slate-800 animate-pulse"
-                  />
-                ))}
-              </div>
-            ) : (
-              <YangTree
-                nodes={treeNodes}
-                selectedNodeId={selectedNode?.id ?? null}
-                expandedIds={expandedIds}
-                searchQuery={debouncedSearch}
-                onToggleExpand={handleToggleExpand}
-                onSelectNode={(n) => setSelectedNodeId(n.id)}
-              />
-            )}
-          </div>
-
-          <div className="lg:col-span-7">
+          }
+          second={
             <NodeInspector
               profileId={selectedProfileId}
               selectedTargetId={selectedTargetId}
@@ -225,9 +342,20 @@ export function SchemaExplorerPage({
               onSendSet={onSendSet}
               onSubscribe={onSubscribe}
             />
-          </div>
-        </div>
+          }
+        />
       )}
+
+      <NetconfYangGathererModal
+        open={gathererOpen}
+        devices={devices}
+        initialDeviceId={gathererInitialDeviceId}
+        onClose={() => setGathererOpen(false)}
+        onFetched={(profileId) => {
+          setPendingProfileId(profileId);
+          void profilesQuery.refetch();
+        }}
+      />
     </section>
   );
 }

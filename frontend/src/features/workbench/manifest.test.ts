@@ -2,10 +2,18 @@ import yaml from 'js-yaml';
 import { describe, expect, it } from 'vitest';
 import {
   buildExecutionRequest,
+  buildMultiProtocolExecutionRequests,
   buildSessionExecutionRequest,
   exportCliYamlManifest,
+  exportMultiProtocolYamlManifest,
 } from './manifest';
-import { PIPELINE_PRESETS } from './presets';
+import {
+  PIPELINE_PRESETS,
+  derivePipelineProtocol,
+  formatPipelineProtocolLabel,
+  groupStepsIntoProtocolBatches,
+  type WorkbenchStep,
+} from './presets';
 
 describe('Workbench manifest & DTO serialization', () => {
   it('builds strict ExecutionRequestSchema and SessionExecutionRequestSchema without extra keys', () => {
@@ -135,5 +143,50 @@ describe('Workbench manifest & DTO serialization', () => {
     expect(ops[2]).toEqual({ validate: { source: 'candidate' } });
     expect(ops[3]).toEqual({ commit: { confirmed: true, confirm_timeout: 60 } });
     expect(ops[4]).toEqual({ unlock: { target: 'candidate' } });
+  });
+
+  it('strips frontend-only step.protocol and builds contiguous batches and YAML docs for mixed GNMI+NETCONF pipelines', () => {
+    const mixedSteps: WorkbenchStep[] = [
+      { op_type: 'get', protocol: 'gnmi', paths: ['/system/state/hostname'], options: { encoding: 'json_ietf' } },
+      { op_type: 'edit_config', protocol: 'netconf', datastore: 'candidate', xml_payload: '<config/>', options: { commit: false } },
+      { op_type: 'commit', protocol: 'netconf', datastore: 'candidate' },
+      { op_type: 'get', protocol: 'gnmi', paths: ['/interfaces'], options: { encoding: 'json_ietf' } },
+    ];
+
+    expect(derivePipelineProtocol(mixedSteps)).toBe('gnmi+netconf');
+    expect(formatPipelineProtocolLabel('gnmi+netconf')).toBe('GNMI+NETCONF');
+
+    const groups = groupStepsIntoProtocolBatches(mixedSteps);
+    expect(groups.map((g) => [g.protocol, g.steps.length])).toEqual([
+      ['gnmi', 1],
+      ['netconf', 2],
+      ['gnmi', 1],
+    ]);
+
+    const batches = buildMultiProtocolExecutionRequests({
+      gnmiDeviceId: 'srlinux-spine-01',
+      netconfDeviceId: 'ocnos-pe-01',
+      steps: mixedSteps,
+    });
+    expect(batches).toHaveLength(3);
+    for (const batch of batches) {
+      for (const op of batch.request.operations) {
+        expect('protocol' in op).toBe(false);
+      }
+    }
+    expect(batches[0].deviceId).toBe('srlinux-spine-01');
+    expect(batches[1].deviceId).toBe('ocnos-pe-01');
+    expect(batches[2].deviceId).toBe('srlinux-spine-01');
+
+    const multiYaml = exportMultiProtocolYamlManifest({
+      gnmiTargetAddress: '172.20.20.2:57400',
+      netconfTargetAddress: '172.20.20.5:830',
+      steps: mixedSteps,
+    });
+    const docs = multiYaml.split(/\n---\n/);
+    expect(docs).toHaveLength(3);
+    expect((yaml.load(docs[0]) as { protocol: string }).protocol).toBe('gnmi');
+    expect((yaml.load(docs[1]) as { protocol: string }).protocol).toBe('netconf');
+    expect((yaml.load(docs[2]) as { protocol: string }).protocol).toBe('gnmi');
   });
 });

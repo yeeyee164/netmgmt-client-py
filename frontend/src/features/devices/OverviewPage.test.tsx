@@ -197,7 +197,9 @@ const MOCK_STATS: StatsSnapshotResponseSchema = {
   },
 };
 
-function renderOverview() {
+function renderOverview(options?: {
+  onGatherYang?: (device: DeviceProfileResponseSchema) => void;
+}) {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
@@ -215,6 +217,7 @@ function renderOverview() {
           onOpenWorkbench={onOpenWorkbench}
           onReplayAudit={onReplayAudit}
           onOpenConnectionSettings={onOpenConnectionSettings}
+          onGatherYang={options?.onGatherYang}
         />
       </ToastProvider>
     </QueryClientProvider>,
@@ -367,5 +370,109 @@ describe('OverviewPage, KpiStrip, DeviceCard & AuditLogTable', () => {
     expect(onOpenWorkbench).toHaveBeenCalledWith(
       expect.objectContaining({ device_id: 'srlinux-spine-01' }),
     );
+  });
+
+  it('expands clicked audit log rows to reveal request steps, step results, and response payload, and shows Gather YANG only on NETCONF cards', async () => {
+    const user = userEvent.setup();
+    const onGatherYang = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/v1/devices') {
+          return new Response(JSON.stringify(MOCK_DEVICES), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/v1/stats') {
+          return new Response(JSON.stringify(MOCK_STATS), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/v1/operations/execute' && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              target: '172.20.20.2:57400',
+              protocol: 'gnmi',
+              success: true,
+              results: [
+                {
+                  op_type: 'capability',
+                  op_id: 'cap-step',
+                  success: true,
+                  data: { models: ['openconfig-interfaces'] },
+                  error: null,
+                  error_code: null,
+                },
+              ],
+              error_summary: null,
+              error_code: null,
+              execution_time_ms: 21.0,
+              stats: null,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }),
+    );
+
+    const { onReplayAudit } = renderOverview({ onGatherYang });
+
+    const spineCard = await screen.findByRole('article', {
+      name: 'Device srlinux-spine-01',
+    });
+    const netconfCard = screen.getByRole('article', {
+      name: 'Device ocnos-pe-01',
+    });
+
+    expect(
+      within(spineCard).queryByRole('button', { name: /gather yang/i }),
+    ).not.toBeInTheDocument();
+    const gatherBtn = within(netconfCard).getByRole('button', {
+      name: /gather yang/i,
+    });
+    await user.click(gatherBtn);
+    expect(onGatherYang).toHaveBeenCalledWith(
+      expect.objectContaining({ device_id: 'ocnos-pe-01' }),
+    );
+
+    // Trigger Test Caps to create an audit entry
+    await user.click(
+      within(spineCard).getByRole('button', { name: /test caps/i }),
+    );
+    const auditRegion = screen.getByRole('region', {
+      name: /session rpc & pipeline audit log/i,
+    });
+    const rowCell = await within(auditRegion).findByText('capability');
+    await user.click(rowCell);
+
+    expect(
+      within(auditRegion).getByText(/request steps json/i),
+    ).toBeInTheDocument();
+    expect(
+      within(auditRegion).getByText(/response payload/i),
+    ).toBeInTheDocument();
+    expect(
+      within(auditRegion).getAllByText(/openconfig-interfaces/i).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(
+      within(auditRegion).getByRole('button', { name: /copy json/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(auditRegion).getByRole('button', { name: /replay in workbench/i }),
+    ).toBeInTheDocument();
+
+    // Existing compact row Replay button still calls onReplay
+    await user.click(within(auditRegion).getByRole('button', { name: /^replay$/i }));
+    expect(onReplayAudit).toHaveBeenCalledTimes(1);
+
+    // Import Config button opens ImportDevicesModal
+    await user.click(screen.getByRole('button', { name: /import config/i }));
+    expect(
+      screen.getByRole('heading', { name: /import host device configs/i }),
+    ).toBeInTheDocument();
   });
 });

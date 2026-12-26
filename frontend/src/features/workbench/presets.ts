@@ -4,12 +4,18 @@ import {
   type ProtocolLiteral,
 } from '../../api/types';
 
+export type PipelineProtocolKind = 'gnmi' | 'netconf' | 'gnmi+netconf';
+
+export interface WorkbenchStep extends OperationStepSchema {
+  protocol?: ProtocolLiteral;
+}
+
 export interface PipelinePreset {
   id: string;
   name: string;
-  protocol: ProtocolLiteral;
+  protocol: PipelineProtocolKind;
   desc: string;
-  steps: OperationStepSchema[];
+  steps: WorkbenchStep[];
 }
 
 export const PIPELINE_PRESETS: PipelinePreset[] = [
@@ -19,15 +25,17 @@ export const PIPELINE_PRESETS: PipelinePreset[] = [
     protocol: 'gnmi',
     desc: 'Chained unary ops over one gRPC channel',
     steps: [
-      { op_type: 'capability' },
+      { op_type: 'capability', protocol: 'gnmi' },
       {
         op_type: 'get',
+        protocol: 'gnmi',
         paths: ['/interfaces/interface[name=ethernet-1/1]/state'],
         datastore: 'all',
         options: { encoding: 'json_ietf', read_scope: 'all' },
       },
       {
         op_type: 'set',
+        protocol: 'gnmi',
         changes: [
           {
             path: '/interfaces/interface[name=ethernet-1/1]/config/description',
@@ -48,6 +56,7 @@ export const PIPELINE_PRESETS: PipelinePreset[] = [
     steps: [
       {
         op_type: 'set',
+        protocol: 'gnmi',
         changes: [
           {
             path: '/interfaces/interface[name=ethernet-1/1]/config/mtu',
@@ -60,6 +69,7 @@ export const PIPELINE_PRESETS: PipelinePreset[] = [
       },
       {
         op_type: 'get',
+        protocol: 'gnmi',
         paths: ['/interfaces/interface[name=ethernet-1/1]/config/mtu'],
         datastore: 'all',
         options: { encoding: 'json_ietf', read_scope: 'config' },
@@ -72,24 +82,27 @@ export const PIPELINE_PRESETS: PipelinePreset[] = [
     protocol: 'netconf',
     desc: 'Lock -> Edit (commit=false) -> Validate -> Commit -> Unlock',
     steps: [
-      { op_type: 'lock', datastore: 'candidate' },
+      { op_type: 'lock', protocol: 'netconf', datastore: 'candidate' },
       {
         op_type: 'edit_config',
+        protocol: 'netconf',
         datastore: 'candidate',
         xml_payload: `<config>\n  <interfaces xmlns="http://openconfig.net/yang/interfaces">\n    <interface>\n      <name>eth0</name>\n      <config>\n        <description>Managed via NetMgmt Workbench</description>\n        <mtu>9000</mtu>\n      </config>\n    </interface>\n  </interfaces>\n</config>`,
         options: { default_operation: 'merge', commit: false },
       },
       {
         op_type: 'validate',
+        protocol: 'netconf',
         datastore: 'candidate',
         options: { source_datastore: 'candidate' },
       },
       {
         op_type: 'commit',
+        protocol: 'netconf',
         datastore: 'candidate',
         options: { confirmed: true, confirm_timeout: 60 },
       },
-      { op_type: 'unlock', datastore: 'candidate' },
+      { op_type: 'unlock', protocol: 'netconf', datastore: 'candidate' },
     ],
   },
   {
@@ -100,6 +113,7 @@ export const PIPELINE_PRESETS: PipelinePreset[] = [
     steps: [
       {
         op_type: 'get_schema',
+        protocol: 'netconf',
         paths: ['openconfig-interfaces'],
         options: {
           identifier: 'openconfig-interfaces',
@@ -109,6 +123,7 @@ export const PIPELINE_PRESETS: PipelinePreset[] = [
       },
       {
         op_type: 'get_config',
+        protocol: 'netconf',
         datastore: 'running',
         paths: ['/interfaces/interface[name=eth0]'],
       },
@@ -145,18 +160,108 @@ export function isStepAllowedForProtocol(
   return PROTOCOL_OPERATION_MATRIX[protocol].includes(norm);
 }
 
+export function resolveStepProtocol(
+  step: WorkbenchStep,
+  fallback: ProtocolLiteral = 'gnmi',
+): ProtocolLiteral {
+  if (step.protocol === 'gnmi' || step.protocol === 'netconf') {
+    return step.protocol;
+  }
+  if (!isStepAllowedForProtocol(step.op_type, 'gnmi')) {
+    return 'netconf';
+  }
+  if (
+    (typeof step.xml_payload === 'string' && step.xml_payload.trim().length > 0) ||
+    step.filter_type === 'subtree' ||
+    (typeof step.filter_expression === 'string' &&
+      step.filter_expression.trim().length > 0) ||
+    step.datastore === 'candidate' ||
+    step.datastore === 'running' ||
+    step.datastore === 'startup'
+  ) {
+    return 'netconf';
+  }
+  if (typeof step.options?.encoding === 'string') {
+    return 'gnmi';
+  }
+  return fallback;
+}
+
+export function tagStepsWithProtocol(
+  steps: WorkbenchStep[],
+  fallback: ProtocolLiteral = 'gnmi',
+): WorkbenchStep[] {
+  return steps.map((step) => ({
+    ...structuredClone(step),
+    protocol: resolveStepProtocol(step, fallback),
+  }));
+}
+
+export function derivePipelineProtocol(
+  steps: WorkbenchStep[],
+  fallback: ProtocolLiteral = 'gnmi',
+): PipelineProtocolKind {
+  if (steps.length === 0) return fallback;
+  let hasGnmi = false;
+  let hasNetconf = false;
+  for (const step of steps) {
+    const p = resolveStepProtocol(step, fallback);
+    if (p === 'gnmi') hasGnmi = true;
+    else hasNetconf = true;
+    if (hasGnmi && hasNetconf) return 'gnmi+netconf';
+  }
+  return hasNetconf ? 'netconf' : 'gnmi';
+}
+
+export function formatPipelineProtocolLabel(kind: PipelineProtocolKind): string {
+  if (kind === 'gnmi+netconf') return 'GNMI+NETCONF';
+  return kind.toUpperCase();
+}
+
+export function groupStepsIntoProtocolBatches(
+  steps: WorkbenchStep[],
+  fallback: ProtocolLiteral = 'gnmi',
+): Array<{
+  protocol: ProtocolLiteral;
+  startIndex: number;
+  steps: WorkbenchStep[];
+}> {
+  const batches: Array<{
+    protocol: ProtocolLiteral;
+    startIndex: number;
+    steps: WorkbenchStep[];
+  }> = [];
+
+  steps.forEach((step, idx) => {
+    const stepProto = resolveStepProtocol(step, fallback);
+    const prev = batches[batches.length - 1];
+    if (prev && prev.protocol === stepProto) {
+      prev.steps.push(step);
+    } else {
+      batches.push({
+        protocol: stepProto,
+        startIndex: idx,
+        steps: [step],
+      });
+    }
+  });
+
+  return batches;
+}
+
 export function createDefaultStep(
   opType: string,
   protocol: ProtocolLiteral,
-): OperationStepSchema {
+): WorkbenchStep {
   const norm = normalizeOpType(opType);
   switch (norm) {
     case 'capability':
     case 'capabilities':
-      return { op_type: 'capability' };
+      return { op_type: 'capability', protocol };
     case 'get':
       return {
         op_type: 'get',
+        protocol,
         paths: ['/system/state/hostname'],
         datastore: protocol === 'gnmi' ? 'all' : 'running',
         options:
@@ -167,6 +272,7 @@ export function createDefaultStep(
     case 'get_config':
       return {
         op_type: 'get_config',
+        protocol: 'netconf',
         datastore: 'running',
         paths: ['/interfaces/interface[name=eth0]'],
       };
@@ -174,6 +280,7 @@ export function createDefaultStep(
     case 'schema':
       return {
         op_type: 'get_schema',
+        protocol: 'netconf',
         paths: ['openconfig-interfaces'],
         options: {
           identifier: 'openconfig-interfaces',
@@ -184,6 +291,7 @@ export function createDefaultStep(
     case 'set':
       return {
         op_type: 'set',
+        protocol,
         changes: [
           {
             path: '/interfaces/interface[name=ethernet-1/1]/config/mtu',
@@ -198,6 +306,7 @@ export function createDefaultStep(
     case 'edit':
       return {
         op_type: 'edit_config',
+        protocol: 'netconf',
         datastore: 'candidate',
         xml_payload:
           '<config>\n  <system xmlns="http://openconfig.net/yang/system">\n    <config><hostname>ocnos-pe-01</hostname></config>\n  </system>\n</config>',
@@ -208,25 +317,27 @@ export function createDefaultStep(
       };
     case 'lock':
     case 'unlock':
-      return { op_type: norm, datastore: 'candidate' };
+      return { op_type: norm, protocol: 'netconf', datastore: 'candidate' };
     case 'validate':
       return {
         op_type: 'validate',
+        protocol: 'netconf',
         datastore: 'candidate',
         options: { source_datastore: 'candidate' },
       };
     case 'commit':
       return {
         op_type: 'commit',
+        protocol: 'netconf',
         datastore: 'candidate',
         options: { confirmed: false, confirm_timeout: 60 },
       };
     case 'cancel_commit':
-      return { op_type: 'cancel_commit', options: {} };
+      return { op_type: 'cancel_commit', protocol: 'netconf', options: {} };
     case 'discard_changes':
-      return { op_type: 'discard_changes' };
+      return { op_type: 'discard_changes', protocol: 'netconf' };
     default:
-      return { op_type: norm };
+      return { op_type: norm, protocol };
   }
 }
 

@@ -1,9 +1,15 @@
 import { useId, useRef, type KeyboardEvent } from 'react';
-import { Play, ShieldCheck } from 'lucide-react';
-import type { OperationStepSchema, ProtocolLiteral } from '../../api/types';
+import { ChevronDown, ChevronRight, Play, ShieldCheck } from 'lucide-react';
+import type { ProtocolLiteral } from '../../api/types';
 import { CodeViewer } from '../../components/CodeViewer';
+import { ResizableSplit } from '../../components/ResizableSplit';
 import { OrderedStepsList } from './PipelineBuilder';
 import { StepEditor } from './StepEditor';
+import {
+  resolveStepProtocol,
+  type PipelineProtocolKind,
+  type WorkbenchStep,
+} from './presets';
 
 export type BuilderTabId = 'visual' | 'yaml' | 'dto';
 
@@ -11,13 +17,17 @@ export interface ManifestInspectorProps {
   activeTab: BuilderTabId;
   onSelectTab: (tab: BuilderTabId) => void;
   protocol: ProtocolLiteral;
-  steps: OperationStepSchema[];
+  pipelineProtocol?: PipelineProtocolKind;
+  steps: WorkbenchStep[];
   selectedStepIndex: number;
   onSelectStep: (idx: number) => void;
   onMoveStep: (idx: number, delta: -1 | 1) => void;
   onRemoveStep: (idx: number) => void;
   onClearSteps: () => void;
-  onChangeStep: (updated: OperationStepSchema) => void;
+  onChangeStep: (updated: WorkbenchStep) => void;
+  onPopOutStep?: (idx: number) => void;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
   yamlText: string;
   dtoJsonText: string;
   dtoEndpointLabel: string;
@@ -37,6 +47,7 @@ export function ManifestInspector({
   activeTab,
   onSelectTab,
   protocol,
+  pipelineProtocol,
   steps,
   selectedStepIndex,
   onSelectStep,
@@ -44,6 +55,9 @@ export function ManifestInspector({
   onRemoveStep,
   onClearSteps,
   onChangeStep,
+  onPopOutStep,
+  collapsed = false,
+  onToggleCollapse,
   yamlText,
   dtoJsonText,
   dtoEndpointLabel,
@@ -82,11 +96,32 @@ export function ManifestInspector({
   return (
     <div className="rounded-2xl bg-surface dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
       <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-        <div
-          role="tablist"
-          aria-label="Pipeline Inspector"
-          className="flex items-center gap-1 overflow-x-auto"
-        >
+        <div className="flex items-center gap-2 min-w-0">
+          {onToggleCollapse && (
+            <button
+              type="button"
+              onClick={onToggleCollapse}
+              aria-expanded={!collapsed}
+              aria-label={
+                collapsed ? 'Expand Pipeline Configure' : 'Collapse Pipeline Configure'
+              }
+              title={
+                collapsed ? 'Expand pipeline pane' : 'Shrink pipeline pane'
+              }
+              className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              {collapsed ? (
+                <ChevronRight className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="w-4 h-4" aria-hidden="true" />
+              )}
+            </button>
+          )}
+          <div
+            role="tablist"
+            aria-label="Pipeline Inspector"
+            className="flex items-center gap-1 overflow-x-auto"
+          >
           {TABS.map((tab, idx) => {
             const active = activeTab === tab.id;
             return (
@@ -112,6 +147,7 @@ export function ManifestInspector({
               </button>
             );
           })}
+          </div>
         </div>
 
         <div className="flex items-center gap-2">
@@ -136,58 +172,86 @@ export function ManifestInspector({
         </div>
       </div>
 
-      <div
-        role="tabpanel"
-        aria-labelledby={`${baseId}-tab-visual`}
-        hidden={activeTab !== 'visual'}
-      >
-        <div className="p-4 grid grid-cols-1 md:grid-cols-12 gap-4">
-          <OrderedStepsList
-            steps={steps}
-            selectedIndex={selectedStepIndex}
-            onSelectStep={onSelectStep}
-            onMoveStep={onMoveStep}
-            onRemoveStep={onRemoveStep}
-            onClearSteps={onClearSteps}
-          />
-          <StepEditor
-            protocol={protocol}
-            step={steps[selectedStepIndex]}
-            stepIndex={selectedStepIndex}
-            onChange={onChangeStep}
-          />
-        </div>
-      </div>
+      {!collapsed && (
+        <>
+          <div
+            role="tabpanel"
+            aria-labelledby={`${baseId}-tab-visual`}
+            hidden={activeTab !== 'visual'}
+          >
+            <div className="p-4">
+              <ResizableSplit
+                direction="horizontal"
+                storageKey="netmgmt_wb_step_split"
+                defaultRatio={0.38}
+                minRatio={0.22}
+                maxRatio={0.68}
+                separatorLabel="Resize Pipeline Steps and Editor"
+                first={
+                  <OrderedStepsList
+                    steps={steps}
+                    selectedIndex={selectedStepIndex}
+                    fallbackProtocol={protocol}
+                    pipelineProtocol={pipelineProtocol}
+                    onSelectStep={onSelectStep}
+                    onMoveStep={onMoveStep}
+                    onRemoveStep={onRemoveStep}
+                    onClearSteps={onClearSteps}
+                    onPopOutStep={onPopOutStep}
+                  />
+                }
+                second={
+                  <StepEditor
+                    protocol={
+                      steps[selectedStepIndex]
+                        ? resolveStepProtocol(steps[selectedStepIndex], protocol)
+                        : protocol
+                    }
+                    step={steps[selectedStepIndex]}
+                    stepIndex={selectedStepIndex}
+                    onChange={onChangeStep}
+                    onPopOut={
+                      onPopOutStep && steps[selectedStepIndex]
+                        ? () => onPopOutStep(selectedStepIndex)
+                        : undefined
+                    }
+                  />
+                }
+              />
+            </div>
+          </div>
 
-      <div
-        role="tabpanel"
-        aria-labelledby={`${baseId}-tab-yaml`}
-        hidden={activeTab !== 'yaml'}
-      >
-        <div className="p-4">
-          <CodeViewer
-            title="Compatible with python client_main.py -c pipeline.yaml (FileConfigBuilder)"
-            code={yamlText}
-            copyLabel="Copy YAML"
-            textClassName="text-cyan-300"
-          />
-        </div>
-      </div>
+          <div
+            role="tabpanel"
+            aria-labelledby={`${baseId}-tab-yaml`}
+            hidden={activeTab !== 'yaml'}
+          >
+            <div className="p-4">
+              <CodeViewer
+                title="Compatible with python client_main.py -c pipeline.yaml (FileConfigBuilder)"
+                code={yamlText}
+                copyLabel="Copy YAML"
+                textClassName="text-cyan-300"
+              />
+            </div>
+          </div>
 
-      <div
-        role="tabpanel"
-        aria-labelledby={`${baseId}-tab-dto`}
-        hidden={activeTab !== 'dto'}
-      >
-        <div className="p-4">
-          <CodeViewer
-            title={dtoEndpointLabel}
-            code={dtoJsonText}
-            copyLabel="Copy JSON"
-            textClassName="text-indigo-300"
-          />
-        </div>
-      </div>
+          <div
+            role="tabpanel"
+            aria-labelledby={`${baseId}-tab-dto`}
+            hidden={activeTab !== 'dto'}
+          >
+            <div className="p-4">
+              <CodeViewer
+                title={dtoEndpointLabel}
+                code={dtoJsonText}
+                copyLabel="Copy JSON"
+                textClassName="text-indigo-300"
+              />
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }

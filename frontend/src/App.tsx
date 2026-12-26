@@ -49,6 +49,12 @@ export function App() {
   const [queuedTelemetryPath, setQueuedTelemetryPath] = useState<string | null>(
     null,
   );
+  const [queuedSchemaProfileId, setQueuedSchemaProfileId] = useState<string | null>(
+    null,
+  );
+  const [queuedGatherDeviceId, setQueuedGatherDeviceId] = useState<string | null>(
+    null,
+  );
 
   const devicesQuery = useDevices();
   const statsQuery = useStatsSnapshot();
@@ -109,12 +115,12 @@ export function App() {
     void checkReadiness();
   };
 
-  const handleSelectView = (view: ViewId) => {
+  const handleSelectView = useCallback((view: ViewId) => {
     setActiveView(view);
     if (typeof window !== 'undefined' && window.location.hash !== `#${view}`) {
       window.location.hash = view;
     }
-  };
+  }, []);
 
   const handleOpenDeviceInWorkbench = (device: DeviceProfileResponseSchema) => {
     const proto = (
@@ -148,6 +154,31 @@ export function App() {
   const handleConsumedTelemetryPath = useCallback(() => {
     setQueuedTelemetryPath(null);
   }, []);
+
+  const handleConsumedSchemaProfileId = useCallback(() => {
+    setQueuedSchemaProfileId(null);
+  }, []);
+
+  const handleConsumedGatherDeviceId = useCallback(() => {
+    setQueuedGatherDeviceId(null);
+  }, []);
+
+  const handleGatherYangFromDevice = useCallback(
+    (device: DeviceProfileResponseSchema) => {
+      setSelectedTargetId(device.device_id);
+      setQueuedGatherDeviceId(device.device_id);
+      handleSelectView('schemas');
+    },
+    [handleSelectView],
+  );
+
+  const handleOpenSchemaProfileInExplorer = useCallback(
+    (profileId: string) => {
+      setQueuedSchemaProfileId(profileId);
+      handleSelectView('schemas');
+    },
+    [handleSelectView],
+  );
 
   const selectedTargetProtocol: ProtocolLiteral = useMemo(() => {
     const matched = targetOptions.find((t) => t.id === selectedTargetId);
@@ -221,6 +252,7 @@ export function App() {
             onOpenWorkbench={handleOpenDeviceInWorkbench}
             onReplayAudit={handleReplayAudit}
             onOpenConnectionSettings={() => setConnectionModalOpen(true)}
+            onGatherYang={handleGatherYangFromDevice}
           />
         ) : activeView === 'workbench' ? (
           <WorkbenchPage
@@ -229,10 +261,16 @@ export function App() {
             onSelectTarget={setSelectedTargetId}
             queuedWorkbench={queuedWorkbench}
             onConsumedQueuedWorkbench={handleConsumedQueuedWorkbench}
+            onOpenSchemaProfile={handleOpenSchemaProfileInExplorer}
           />
         ) : activeView === 'schemas' ? (
           <SchemaExplorerPage
             selectedTargetId={selectedTargetId}
+            devices={devices}
+            queuedProfileId={queuedSchemaProfileId}
+            onConsumedQueuedProfileId={handleConsumedSchemaProfileId}
+            queuedGatherDeviceId={queuedGatherDeviceId}
+            onConsumedGatherDeviceId={handleConsumedGatherDeviceId}
             onSendGet={handleSendGetFromSchema}
             onSendSet={handleSendSetFromSchema}
             onSubscribe={handleSubscribeFromSchema}

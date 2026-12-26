@@ -2,6 +2,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiRequest } from './client';
 import { statsKeys } from './stats';
 import type {
+  DeviceImportRequestSchema,
+  DeviceImportResponseSchema,
   DeviceProfileResponseSchema,
   DeviceRegisterRequestSchema,
 } from './types';
@@ -55,6 +57,21 @@ export function useDeleteDevice() {
       }),
     onSuccess: (_data, deviceId) => {
       queryClient.removeQueries({ queryKey: deviceKeys.detail(deviceId) });
+      void queryClient.invalidateQueries({ queryKey: deviceKeys.all });
+      void queryClient.invalidateQueries({ queryKey: statsKeys.all });
+    },
+  });
+}
+
+export function useImportDevices() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: DeviceImportRequestSchema) =>
+      apiRequest<DeviceImportResponseSchema>('/api/v1/devices/import', {
+        method: 'POST',
+        json: payload,
+      }),
+    onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: deviceKeys.all });
       void queryClient.invalidateQueries({ queryKey: statsKeys.all });
     },

@@ -5,12 +5,18 @@ import type {
   ProtocolLiteral,
   SessionExecutionRequestSchema,
 } from '../../api/types';
-import { normalizeOpType } from './presets';
+import {
+  groupStepsIntoProtocolBatches,
+  normalizeOpType,
+  resolveStepProtocol,
+  type WorkbenchStep,
+} from './presets';
 
 function sanitizeStepForDto(
-  step: OperationStepSchema,
-  protocol: ProtocolLiteral,
+  step: WorkbenchStep,
+  fallbackProtocol: ProtocolLiteral,
 ): OperationStepSchema {
+  const effectiveProtocol = resolveStepProtocol(step, fallbackProtocol);
   const norm = normalizeOpType(step.op_type);
   const out: OperationStepSchema = { op_type: norm };
 
@@ -48,7 +54,7 @@ function sanitizeStepForDto(
     }));
   }
 
-  if (step.xml_payload !== undefined && step.xml_payload !== null) {
+  if (typeof step.xml_payload === 'string' && step.xml_payload.trim().length > 0) {
     out.xml_payload = step.xml_payload;
   }
 
@@ -63,7 +69,7 @@ function sanitizeStepForDto(
       cleanedOpts[k] = v;
     }
   }
-  if ((norm === 'edit_config' || norm === 'edit') && protocol === 'netconf') {
+  if ((norm === 'edit_config' || norm === 'edit') && effectiveProtocol === 'netconf') {
     if (!('commit' in cleanedOpts)) {
       cleanedOpts.commit = false;
     }
@@ -78,7 +84,8 @@ function sanitizeStepForDto(
 export function buildExecutionRequest(params: {
   deviceId: string;
   protocol: ProtocolLiteral;
-  steps: OperationStepSchema[];
+  steps: WorkbenchStep[];
+  schemaProfileId?: string | null;
   validateOnly?: boolean;
   timeoutSeconds?: number;
   continueOnError?: boolean;
@@ -87,6 +94,7 @@ export function buildExecutionRequest(params: {
     device_id: params.deviceId,
     protocol: params.protocol,
     operations: params.steps.map((s) => sanitizeStepForDto(s, params.protocol)),
+    ...(params.schemaProfileId ? { schema_profile_id: params.schemaProfileId } : {}),
     validate_only: Boolean(params.validateOnly),
     timeout_seconds: params.timeoutSeconds ?? 30,
     continue_on_error: Boolean(params.continueOnError),
@@ -95,7 +103,8 @@ export function buildExecutionRequest(params: {
 
 export function buildSessionExecutionRequest(params: {
   protocol: ProtocolLiteral;
-  steps: OperationStepSchema[];
+  steps: WorkbenchStep[];
+  schemaProfileId?: string | null;
   validateOnly?: boolean;
   timeoutSeconds?: number;
   continueOnError?: boolean;
@@ -103,10 +112,73 @@ export function buildSessionExecutionRequest(params: {
   return {
     protocol: params.protocol,
     operations: params.steps.map((s) => sanitizeStepForDto(s, params.protocol)),
+    ...(params.schemaProfileId ? { schema_profile_id: params.schemaProfileId } : {}),
     validate_only: Boolean(params.validateOnly),
     timeout_seconds: params.timeoutSeconds ?? 30,
     continue_on_error: Boolean(params.continueOnError),
   };
+}
+
+export interface MixedExecutionBatch {
+  batchIndex: number;
+  startIndex: number;
+  protocol: ProtocolLiteral;
+  deviceId: string;
+  useSession: boolean;
+  sessionId?: string;
+  request: ExecutionRequestSchema | SessionExecutionRequestSchema;
+}
+
+export function buildMultiProtocolExecutionRequests(params: {
+  gnmiDeviceId: string;
+  netconfDeviceId: string;
+  steps: WorkbenchStep[];
+  fallbackProtocol?: ProtocolLiteral;
+  netconfSessionId?: string | null;
+  schemaProfileId?: string | null;
+  validateOnly?: boolean;
+  timeoutSeconds?: number;
+  continueOnError?: boolean;
+}): MixedExecutionBatch[] {
+  const batches = groupStepsIntoProtocolBatches(
+    params.steps,
+    params.fallbackProtocol ?? 'gnmi',
+  );
+  return batches.map((batch, batchIndex) => {
+    const useSession =
+      batch.protocol === 'netconf' && Boolean(params.netconfSessionId);
+    const deviceId =
+      batch.protocol === 'gnmi' ? params.gnmiDeviceId : params.netconfDeviceId;
+    const request = useSession
+      ? buildSessionExecutionRequest({
+          protocol: batch.protocol,
+          steps: batch.steps,
+          schemaProfileId: params.schemaProfileId,
+          validateOnly: params.validateOnly,
+          timeoutSeconds: params.timeoutSeconds,
+          continueOnError: params.continueOnError,
+        })
+      : buildExecutionRequest({
+          deviceId,
+          protocol: batch.protocol,
+          steps: batch.steps,
+          schemaProfileId: params.schemaProfileId,
+          validateOnly: params.validateOnly,
+          timeoutSeconds: params.timeoutSeconds,
+          continueOnError: params.continueOnError,
+        });
+    return {
+      batchIndex,
+      startIndex: batch.startIndex,
+      protocol: batch.protocol,
+      deviceId,
+      useSession,
+      ...(useSession && params.netconfSessionId
+        ? { sessionId: params.netconfSessionId }
+        : {}),
+      request,
+    };
+  });
 }
 
 function stepToYamlEntry(
@@ -280,7 +352,7 @@ function stepToYamlEntry(
 export function exportCliYamlManifest(params: {
   targetAddress: string;
   protocol: ProtocolLiteral;
-  steps: OperationStepSchema[];
+  steps: WorkbenchStep[];
 }): string {
   const targetKey = params.targetAddress.trim() || '127.0.0.1:57400';
   const manifest = {
@@ -288,7 +360,7 @@ export function exportCliYamlManifest(params: {
     targets: {
       [targetKey]: {
         operations: params.steps.map((s) =>
-          stepToYamlEntry(s, params.protocol),
+          stepToYamlEntry(s, resolveStepProtocol(s, params.protocol)),
         ),
       },
     },
@@ -298,4 +370,38 @@ export function exportCliYamlManifest(params: {
     noRefs: true,
     quotingType: '"',
   });
+}
+
+export function exportMultiProtocolYamlManifest(params: {
+  gnmiTargetAddress: string;
+  netconfTargetAddress: string;
+  steps: WorkbenchStep[];
+  fallbackProtocol?: ProtocolLiteral;
+}): string {
+  const batches = groupStepsIntoProtocolBatches(
+    params.steps,
+    params.fallbackProtocol ?? 'gnmi',
+  );
+  if (batches.length === 0) {
+    return exportCliYamlManifest({
+      targetAddress:
+        (params.fallbackProtocol ?? 'gnmi') === 'netconf'
+          ? params.netconfTargetAddress
+          : params.gnmiTargetAddress,
+      protocol: params.fallbackProtocol ?? 'gnmi',
+      steps: [],
+    });
+  }
+  return batches
+    .map((batch) =>
+      exportCliYamlManifest({
+        targetAddress:
+          batch.protocol === 'gnmi'
+            ? params.gnmiTargetAddress
+            : params.netconfTargetAddress,
+        protocol: batch.protocol,
+        steps: batch.steps,
+      }).trimEnd(),
+    )
+    .join('\n---\n');
 }

@@ -151,4 +151,51 @@ describe('SessionTransactionBar', () => {
     await user.click(screen.getByRole('button', { name: 'gNMI' }));
     expect(onChangeProtocol).toHaveBeenCalledWith('gnmi');
   });
+
+  it('omits legacy grpc.Channel message in gNMI mode and supports Inspect YANG Profile', async () => {
+    const user = userEvent.setup();
+    const onInspect = vi.fn();
+
+    render(
+      <SessionTransactionBar
+        protocol="gnmi"
+        onChangeProtocol={vi.fn()}
+        devices={DEVICES}
+        selectedTargetId="srlinux-spine-01"
+        onSelectTarget={vi.fn()}
+        activeSession={null}
+        isBusy={false}
+        conflictError={null}
+        onOpenSession={vi.fn()}
+        onCloseSession={vi.fn()}
+        onSessionAction={vi.fn()}
+        onClearConflict={vi.fn()}
+        schemaProfiles={[
+          {
+            profile_id: 'dir:srlinux',
+            display_name: 'srlinux',
+            source_kind: 'directory',
+            content_id: null,
+            module_count: 5,
+            created_at: null,
+            updated_at: null,
+          },
+        ]}
+        selectedSchemaProfileId="dir:srlinux"
+        onSelectSchemaProfile={vi.fn()}
+        onInspectSchemaProfile={onInspect}
+      />,
+    );
+
+    expect(
+      screen.queryByText(/Single persistent/i),
+    ).not.toBeInTheDocument();
+
+    const inspectBtn = screen.getByRole('button', {
+      name: /inspect yang profile/i,
+    });
+    expect(inspectBtn).toBeEnabled();
+    await user.click(inspectBtn);
+    expect(onInspect).toHaveBeenCalledTimes(1);
+  });
 });

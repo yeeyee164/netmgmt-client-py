@@ -145,4 +145,36 @@ describe('AppShell, CodeViewer & ToastProvider', () => {
     await user.click(screen.getByRole('button', { name: /dismiss action complete/i }));
     expect(screen.queryByText('Action Complete')).not.toBeInTheDocument();
   });
+
+  it('collapses, expands, and resizes the desktop Workspace sidebar via the brand icon toggle', async () => {
+    window.localStorage.clear();
+    const user = userEvent.setup();
+    renderHarness();
+
+    const toggleBtns = screen.getAllByRole('button', {
+      name: /collapse workspace sidebar/i,
+    });
+    expect(toggleBtns).toHaveLength(1);
+    const toggleBtn = toggleBtns[0];
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(toggleBtn).toHaveAttribute('title', 'Click to shrink Workspace');
+    expect(
+      screen.getByRole('separator', { name: 'Resize Workspace Sidebar' }),
+    ).toBeInTheDocument();
+
+    await user.click(toggleBtn);
+    const expandBtn = screen.getByRole('button', {
+      name: /expand workspace sidebar/i,
+    });
+    expect(expandBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(expandBtn).toHaveAttribute('title', 'Click to expand Workspace');
+    expect(
+      screen.queryByRole('separator', { name: 'Resize Workspace Sidebar' }),
+    ).not.toBeInTheDocument();
+
+    await user.click(expandBtn);
+    expect(
+      screen.getByRole('button', { name: /collapse workspace sidebar/i }),
+    ).toHaveAttribute('aria-expanded', 'true');
+  });
 });

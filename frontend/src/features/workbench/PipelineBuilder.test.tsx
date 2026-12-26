@@ -19,7 +19,7 @@ function BuilderHarness({ initialProto = 'gnmi' as ProtocolLiteral }) {
   const [selectedIndex, setSelectedIndex] = useState(0);
 
   const handleLoadPreset = (preset: PipelinePreset) => {
-    setProtocol(preset.protocol);
+    setProtocol(preset.protocol === 'netconf' ? 'netconf' : 'gnmi');
     setSteps(structuredClone(preset.steps));
     setSelectedIndex(0);
   };
@@ -140,5 +140,78 @@ describe('PipelineBuilder & StepEditor', () => {
       screen.getByTestId('steps-json').textContent ?? '[]',
     ) as OperationStepSchema[];
     expect(parsed[2].changes?.[0].operation).toBe('replace');
+  });
+
+  it('supports extended NETCONF edit_config options and payload modes', async () => {
+    const user = userEvent.setup();
+    render(<BuilderHarness />);
+
+    const sidebar = screen.getByRole('complementary', { name: 'Saved Pipelines' });
+    await user.click(
+      within(sidebar).getByRole('button', {
+        name: /netconf candidate transaction/i,
+      }),
+    );
+
+    // Select step 2 (edit_config)
+    await user.click(screen.getByRole('button', { name: /2 edit_config/i }));
+    await user.selectOptions(screen.getByLabelText(/test option/i), 'test-then-set');
+    await user.selectOptions(
+      screen.getByLabelText(/error option/i),
+      'rollback-on-error',
+    );
+    await user.click(screen.getByLabelText(/lock target/i));
+
+    const parsed = JSON.parse(
+      screen.getByTestId('steps-json').textContent ?? '[]',
+    ) as OperationStepSchema[];
+    expect(parsed[1].options?.test_option).toBe('test-then-set');
+    expect(parsed[1].options?.error_option).toBe('rollback-on-error');
+    expect(parsed[1].options?.lock_target).toBe(true);
+
+    // Switch Payload Mode to Structured Changes, add a change, and verify xml_payload is removed and mode stays on Structured Changes
+    await user.click(screen.getByRole('button', { name: /structured changes/i }));
+    await user.click(screen.getByRole('button', { name: /add change/i }));
+
+    expect(
+      screen.getByRole('button', { name: /structured changes/i }),
+    ).toHaveAttribute('aria-pressed', 'true');
+    let afterSwitch = JSON.parse(
+      screen.getByTestId('steps-json').textContent ?? '[]',
+    ) as OperationStepSchema[];
+    expect(afterSwitch[1].xml_payload).toBeUndefined();
+    expect(afterSwitch[1].changes).toHaveLength(1);
+
+    // Switch back to XML <config> and verify changes is cleared and XML draft is restored
+    await user.click(screen.getByRole('button', { name: /xml <config>/i }));
+    afterSwitch = JSON.parse(
+      screen.getByTestId('steps-json').textContent ?? '[]',
+    ) as OperationStepSchema[];
+    expect(afterSwitch[1].changes).toBeUndefined();
+    expect(afterSwitch[1].xml_payload).toContain('<interfaces');
+  });
+
+  it('preserves each step protocol badge and editor fields when switching the active palette tab', async () => {
+    const user = userEvent.setup();
+    render(<BuilderHarness initialProto="gnmi" />);
+
+    // Select gNMI get step (index 1) and verify gNMI fields render
+    await user.click(screen.getByRole('button', { name: /2 get/i }));
+    expect(screen.getByLabelText(/data scope/i)).toBeInTheDocument();
+
+    // Switch top tab to NETCONF and add a NETCONF edit_config step
+    await user.click(screen.getByRole('button', { name: /switch protocol netconf/i }));
+    const sidebar = screen.getByRole('complementary', { name: 'Saved Pipelines' });
+    await user.click(within(sidebar).getByRole('button', { name: /^\+ edit_config$/i }));
+
+    // Pipeline badge becomes GNMI+NETCONF
+    expect(screen.getByTestId('ordered-steps-protocol-badge')).toHaveTextContent(
+      'GNMI+NETCONF',
+    );
+
+    // Re-selecting step 2 (gNMI get) still shows gNMI Encoding / Data Scope fields
+    await user.click(screen.getByRole('button', { name: /2 get/i }));
+    expect(screen.getByLabelText(/data scope/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/source datastore/i)).not.toBeInTheDocument();
   });
 });

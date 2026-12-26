@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Trash2 } from 'lucide-react';
+import { Database, Trash2 } from 'lucide-react';
 import type { DeviceProfileResponseSchema } from '../../api/types';
 import { formatSecuritySummary, type DeviceObservation } from './sessionStore';
 
@@ -10,6 +10,7 @@ export interface DeviceCardProps {
   isDeleting: boolean;
   onTestCaps: (device: DeviceProfileResponseSchema) => void;
   onOpenWorkbench: (device: DeviceProfileResponseSchema) => void;
+  onGatherYang?: (device: DeviceProfileResponseSchema) => void;
   onDelete: (deviceId: string) => void;
 }
 
@@ -20,6 +21,7 @@ export function DeviceCard({
   isDeleting,
   onTestCaps,
   onOpenWorkbench,
+  onGatherYang,
   onDelete,
 }: DeviceCardProps) {
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -124,6 +126,17 @@ export function DeviceCard({
           >
             Workbench
           </button>
+          {!isGnmi && onGatherYang && (
+            <button
+              type="button"
+              onClick={() => onGatherYang(device)}
+              title="Discover supported YANG models (<hello>) and gather via <get-schema>"
+              className="inline-flex items-center gap-1 py-1.5 px-2 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30 text-[11px] font-semibold transition-colors whitespace-nowrap"
+            >
+              <Database className="w-3 h-3" aria-hidden="true" />
+              <span>Gather YANG</span>
+            </button>
+          )}
           {!confirmingDelete && (
             <button
               type="button"
