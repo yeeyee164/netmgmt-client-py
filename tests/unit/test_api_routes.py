@@ -660,6 +660,65 @@ class TestSchemaRoutes:
         assert val_resp.status_code == 200
         assert val_resp.json() == {"valid": True, "errors": []}
 
+    def test_schema_profiles_and_tree_endpoints(self):
+        from application.exceptions import ApplicationError
+
+        app = _make_test_app()
+        fake_schema = MagicMock()
+        fake_schema.list_profiles.return_value = [
+            {
+                "profile_id": "srlinux",
+                "content_id": "abc123",
+                "module_count": 2,
+                "created_at": "2026-12-12T00:00:00",
+                "updated_at": "2026-12-12T00:00:00",
+            }
+        ]
+        fake_schema.get_profile_tree.return_value = {
+            "profile_id": "srlinux",
+            "module_count": 1,
+            "nodes": [
+                {
+                    "id": "mod:openconfig-interfaces",
+                    "name": "openconfig-interfaces",
+                    "module": "openconfig-interfaces",
+                    "kind": "module",
+                    "path": "/openconfig-interfaces",
+                    "config": True,
+                    "type": "module",
+                    "constraint": None,
+                    "description": "Interfaces module",
+                    "keys": [],
+                    "children": [],
+                }
+            ],
+        }
+        app.dependency_overrides[get_schema_service] = lambda: fake_schema
+        client = TestClient(app)
+
+        profs_resp = client.get("/api/v1/schemas/profiles", headers=ALICE_HEADERS)
+        assert profs_resp.status_code == 200
+        assert profs_resp.json()[0]["profile_id"] == "srlinux"
+        assert profs_resp.json()[0]["module_count"] == 2
+
+        tree_resp = client.get(
+            "/api/v1/schemas/profiles/srlinux/tree?max_depth=4",
+            headers=ALICE_HEADERS,
+        )
+        assert tree_resp.status_code == 200
+        assert tree_resp.json()["profile_id"] == "srlinux"
+        assert tree_resp.json()["nodes"][0]["kind"] == "module"
+
+        fake_schema.get_profile_tree.side_effect = ApplicationError(
+            "Schema profile 'missing' was not found.",
+            error_code="SCHEMA_PROFILE_NOT_FOUND",
+        )
+        not_found_resp = client.get(
+            "/api/v1/schemas/profiles/missing/tree", headers=ALICE_HEADERS
+        )
+        assert not_found_resp.status_code == 404
+        assert not_found_resp.json()["error_code"] == "SCHEMA_PROFILE_NOT_FOUND"
+
 
 class TestDeploymentHardeningAndPublicPackages:
     def test_parse_api_keys_no_default_fallback(self):
@@ -728,3 +787,168 @@ class TestDeploymentHardeningAndPublicPackages:
             "GNMIValidator",
             "NetconfValidator",
         } <= set(specs.__all__)
+
+    def test_frontend_spa_static_serving_and_api_404_preservation(self, tmp_path):
+        (tmp_path / "index.html").write_text("<!doctype html><html><body>Workbench</body></html>", encoding="utf-8")
+        assets_dir = tmp_path / "assets"
+        assets_dir.mkdir()
+        (assets_dir / "app.js").write_text("console.log('workbench');", encoding="utf-8")
+
+        app_enabled = create_app(
+            APISettings(
+                auth_enabled=False,
+                serve_frontend_dist=True,
+                frontend_dist_dir=str(tmp_path),
+            )
+        )
+        with TestClient(app_enabled) as client:
+            root_resp = client.get("/")
+            assert root_resp.status_code == 200
+            assert "Workbench" in root_resp.text
+
+            asset_resp = client.get("/assets/app.js")
+            assert asset_resp.status_code == 200
+            assert "workbench" in asset_resp.text
+
+            spa_resp = client.get("/workbench")
+            assert spa_resp.status_code == 200
+            assert "Workbench" in spa_resp.text
+
+            api_404 = client.get("/api/v1/does-not-exist")
+            assert api_404.status_code == 404
+            assert api_404.json()["detail"] == "Not Found"
+
+        app_disabled = create_app(
+            APISettings(
+                auth_enabled=False,
+                serve_frontend_dist=False,
+                frontend_dist_dir=str(tmp_path),
+            )
+        )
+        with TestClient(app_disabled) as client:
+            assert client.get("/").status_code == 404
+
+    def test_import_devices_json_yaml_and_path_security(self, tmp_path):
+        import json
+
+        app = _make_test_app()
+        client = TestClient(app)
+
+        json_payload = json.dumps(
+            {
+                "r1": {
+                    "credentials": {"username": "admin", "password": "secret"},
+                    "protocols": {"gnmi": "10.10.0.1:57400", "netconf": "10.10.0.1:830"},
+                }
+            }
+        )
+        resp = client.post(
+            "/api/v1/devices/import",
+            headers=ALICE_HEADERS,
+            json={"content": json_payload, "filename": "testing_env.json"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["imported_count"] == 2
+        assert {d["device_id"] for d in body["devices"]} == {"r1_gnmi", "r1_netconf"}
+
+        # Re-importing without replace_existing skips duplicates
+        dup_resp = client.post(
+            "/api/v1/devices/import",
+            headers=ALICE_HEADERS,
+            json={"content": json_payload, "filename": "testing_env.json", "replace_existing": False},
+        )
+        assert dup_resp.status_code == 200
+        assert dup_resp.json()["imported_count"] == 0
+        assert set(dup_resp.json()["skipped"]) == {"r1_gnmi", "r1_netconf"}
+
+        # YAML import succeeds
+        yaml_resp = client.post(
+            "/api/v1/devices/import",
+            headers=ALICE_HEADERS,
+            json={
+                "content": "devices:\n  srl2:\n    target: 10.10.0.2:57400\n    protocol: gnmi\n    insecure: true\n",
+                "filename": "devices.yaml",
+            },
+        )
+        assert yaml_resp.status_code == 200
+        assert yaml_resp.json()["imported_count"] == 1
+
+        # Server filesystem path blocked when allow_client_filesystem_paths=False
+        seed_file = tmp_path / "env.json"
+        seed_file.write_text(json_payload, encoding="utf-8")
+        forbidden_resp = client.post(
+            "/api/v1/devices/import",
+            headers=ALICE_HEADERS,
+            json={"server_file_path": str(seed_file)},
+        )
+        assert forbidden_resp.status_code == 400
+        assert forbidden_resp.json()["error_code"] == "FORBIDDEN_FILESYSTEM_PATH"
+
+    def test_netconf_discovery_fetch_and_device_profile_routes(self):
+        app = _make_test_app()
+        fake_schema = MagicMock()
+        fake_schema.get_device_schema_summary.return_value = {
+            "device_id": "netopeer2",
+            "target": "172.20.20.4:830",
+            "protocol": "netconf",
+            "active_profile_id": "device:172.20.20.4:830",
+            "supported_models_count": 2,
+            "cached_models_count": 1,
+        }
+        fake_schema.discover_netconf_models.return_value = {
+            "device_id": "netopeer2",
+            "target": "172.20.20.4:830",
+            "profile_id": "device:172.20.20.4:830",
+            "capabilities_count": 4,
+            "total_models": 1,
+            "cached_count": 0,
+            "models": [
+                {
+                    "name": "openconfig-interfaces",
+                    "revision": "2024-04-04",
+                    "namespace": "http://openconfig.net/yang/interfaces",
+                    "features": ["arbitrary-names"],
+                    "cached": False,
+                    "cached_revision": None,
+                    "source": None,
+                    "last_seen": "2026-12-12T00:00:00",
+                }
+            ],
+        }
+        fake_schema.fetch_netconf_models.return_value = {
+            "device_id": "netopeer2",
+            "target": "172.20.20.4:830",
+            "profile_id": "device:172.20.20.4:830",
+            "fetched_count": 1,
+            "failed_count": 0,
+            "results": [
+                {
+                    "name": "openconfig-interfaces",
+                    "revision": "2024-04-04",
+                    "success": True,
+                    "error": None,
+                }
+            ],
+        }
+        app.dependency_overrides[get_schema_service] = lambda: fake_schema
+        client = TestClient(app)
+
+        sum_resp = client.get("/api/v1/schemas/devices/netopeer2/profile", headers=ALICE_HEADERS)
+        assert sum_resp.status_code == 200
+        assert sum_resp.json()["active_profile_id"] == "device:172.20.20.4:830"
+
+        disc_resp = client.get(
+            "/api/v1/schemas/netconf/netopeer2/models?refresh=true",
+            headers=ALICE_HEADERS,
+        )
+        assert disc_resp.status_code == 200
+        assert disc_resp.json()["models"][0]["name"] == "openconfig-interfaces"
+
+        fetch_resp = client.post(
+            "/api/v1/schemas/netconf/netopeer2/fetch",
+            headers=ALICE_HEADERS,
+            json={"models": [{"name": "openconfig-interfaces", "revision": "2024-04-04"}]},
+        )
+        assert fetch_resp.status_code == 200
+        assert fetch_resp.json()["fetched_count"] == 1

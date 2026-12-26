@@ -3,7 +3,7 @@
 Pydantic v2 HTTP schemas for device inventory and endpoint configuration.
 """
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from api.schemas.common import ProtocolLiteral, StrictRequestModel
 
@@ -52,3 +52,30 @@ class DeviceProfileResponseSchema(BaseModel):
     tls_version: str | None = None
     gnmi_use_tunnel: bool = False
     gnmi_target_name: str | None = None
+
+
+class DeviceImportRequestSchema(StrictRequestModel):
+    """Request payload for importing device profiles from JSON/YAML content or server path."""
+
+    content: str | None = Field(default=None, max_length=2_000_000)
+    filename: str = Field(default="devices.json", min_length=1, max_length=255)
+    server_file_path: str | None = Field(default=None, max_length=1024)
+    replace_existing: bool = False
+
+    @model_validator(mode="after")
+    def _validate_source(self) -> "DeviceImportRequestSchema":
+        has_content = bool(self.content and self.content.strip())
+        has_path = bool(self.server_file_path and self.server_file_path.strip())
+        if has_content == has_path:
+            raise ValueError(
+                "Provide exactly one of non-empty 'content' or 'server_file_path'."
+            )
+        return self
+
+
+class DeviceImportResponseSchema(BaseModel):
+    """Result summary for a batch device config import."""
+
+    imported_count: int
+    devices: list[DeviceProfileResponseSchema] = Field(default_factory=list)
+    skipped: list[str] = Field(default_factory=list)

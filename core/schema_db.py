@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import hashlib
+import json
 import tempfile
 import threading
 from datetime import datetime, timezone
@@ -46,6 +47,8 @@ class SchemaDB:
 
         self.models_dir = self.cache_dir / "models"
         self.models_dir.mkdir(parents=True, exist_ok=True)
+        self.profiles_dir = self.cache_dir / "profiles"
+        self.profiles_dir.mkdir(parents=True, exist_ok=True)
 
         if db_path is None:
             self.db_path = self.cache_dir / "schema_cache.db"
@@ -128,6 +131,17 @@ class SchemaDB:
                     profile_id TEXT NOT NULL,
                     last_seen TIMESTAMP NOT NULL,
                     FOREIGN KEY(profile_id) REFERENCES schema_profiles(profile_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS device_supported_models (
+                    device_key TEXT NOT NULL,
+                    protocol TEXT NOT NULL,
+                    module_name TEXT NOT NULL,
+                    revision TEXT NOT NULL DEFAULT '',
+                    namespace TEXT,
+                    features_json TEXT,
+                    last_seen TIMESTAMP NOT NULL,
+                    PRIMARY KEY(device_key, module_name, revision)
                 );
                 """
             )
@@ -293,6 +307,7 @@ class SchemaDB:
                         )
 
                 self._conn.commit()
+                self.sync_profile_module_links()
                 return target_path
 
         except Exception as e:
@@ -564,6 +579,7 @@ class SchemaDB:
             "profile_modules",
             "profile_datastores",
             "device_bindings",
+            "device_supported_models",
         ]
         with self._lock:
             cursor = self._conn.cursor()
@@ -584,6 +600,256 @@ class SchemaDB:
                 """
             )
             return [dict(row) for row in cursor.fetchall()]
+
+    def sync_profile_module_links(self, profile_id: Optional[str] = None) -> int:
+        """
+        Reconciles `profile_modules` links from each profile's `canonical_json` manifest
+        against currently indexed rows in `schema_modules`. Returns count of newly linked rows.
+        """
+        with self._lock:
+            cursor = self._conn.cursor()
+            if profile_id is not None:
+                cursor.execute(
+                    "SELECT profile_id, canonical_json FROM schema_profiles WHERE profile_id=?",
+                    (profile_id,),
+                )
+            else:
+                cursor.execute("SELECT profile_id, canonical_json FROM schema_profiles")
+            profile_rows = cursor.fetchall()
+            inserted = 0
+            for prow in profile_rows:
+                pid = prow["profile_id"]
+                try:
+                    manifest = json.loads(prow["canonical_json"] or "{}")
+                except ValueError:
+                    continue
+                declared = manifest.get("modules") or []
+                for mod_ref in declared:
+                    m_name = str(mod_ref.get("name") or "").strip()
+                    if not m_name:
+                        continue
+                    m_rev = mod_ref.get("revision")
+                    mod_id: Optional[int] = None
+                    if m_rev:
+                        cursor.execute(
+                            "SELECT module_id FROM schema_modules WHERE name=? AND revision=? ORDER BY created_at DESC LIMIT 1",
+                            (m_name, str(m_rev)),
+                        )
+                        found = cursor.fetchone()
+                        if found:
+                            mod_id = int(found["module_id"])
+                    if mod_id is None:
+                        cursor.execute(
+                            "SELECT module_id FROM schema_modules WHERE name=? ORDER BY revision DESC, created_at DESC LIMIT 1",
+                            (m_name,),
+                        )
+                        found = cursor.fetchone()
+                        if found:
+                            mod_id = int(found["module_id"])
+                    if mod_id is not None:
+                        cursor.execute(
+                            "INSERT OR IGNORE INTO profile_modules (profile_id, module_id) VALUES (?, ?)",
+                            (pid, mod_id),
+                        )
+                        if cursor.rowcount > 0:
+                            inserted += 1
+            if inserted > 0:
+                self._conn.commit()
+            return inserted
+
+    def save_device_supported_models(
+        self,
+        device_key: str,
+        protocol: str,
+        models: Sequence[Dict[str, Any]],
+    ) -> None:
+        """Replaces the advertised YANG model manifest stored for `device_key`."""
+        with self._lock:
+            now_str = datetime.now(timezone.utc).isoformat()
+            cursor = self._conn.cursor()
+            cursor.execute(
+                "DELETE FROM device_supported_models WHERE device_key=?",
+                (device_key,),
+            )
+            for item in models:
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                revision = str(item.get("revision") or "").strip()
+                namespace = item.get("namespace")
+                features = [str(f) for f in (item.get("features") or []) if str(f).strip()]
+                cursor.execute(
+                    """
+                    INSERT OR REPLACE INTO device_supported_models (
+                        device_key, protocol, module_name, revision, namespace, features_json, last_seen
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        device_key,
+                        protocol,
+                        name,
+                        revision,
+                        namespace,
+                        json.dumps(features),
+                        now_str,
+                    ),
+                )
+            self._conn.commit()
+
+    def get_device_supported_models(self, device_key: str) -> List[Dict[str, Any]]:
+        """
+        Returns the device's advertised YANG models joined live against local `schema_modules`
+        so callers know which models are already cached locally vs need `<get-schema>`.
+        """
+        with self._lock:
+            cursor = self._conn.cursor()
+            cursor.execute(
+                """
+                SELECT protocol, module_name, revision, namespace, features_json, last_seen
+                FROM device_supported_models
+                WHERE device_key=?
+                ORDER BY module_name ASC, revision DESC
+                """,
+                (device_key,),
+            )
+            rows = cursor.fetchall()
+            out: List[Dict[str, Any]] = []
+            for row in rows:
+                mod_name = str(row["module_name"])
+                rev = str(row["revision"] or "").strip() or None
+                cached_row = None
+                if rev is not None:
+                    cursor.execute(
+                        """
+                        SELECT module_id, revision, source, file_path
+                        FROM schema_modules
+                        WHERE name=? AND revision=?
+                        ORDER BY created_at DESC LIMIT 1
+                        """,
+                        (mod_name, rev),
+                    )
+                    cached_row = cursor.fetchone()
+                if cached_row is None:
+                    cursor.execute(
+                        """
+                        SELECT module_id, revision, source, file_path
+                        FROM schema_modules
+                        WHERE name=?
+                        ORDER BY revision DESC, created_at DESC LIMIT 1
+                        """,
+                        (mod_name,),
+                    )
+                    cached_row = cursor.fetchone()
+
+                is_cached = bool(
+                    cached_row is not None
+                    and cached_row["file_path"]
+                    and os.path.isfile(cached_row["file_path"])
+                )
+                try:
+                    features = json.loads(row["features_json"] or "[]")
+                except ValueError:
+                    features = []
+                out.append(
+                    {
+                        "name": mod_name,
+                        "revision": rev,
+                        "namespace": row["namespace"],
+                        "features": [str(f) for f in features],
+                        "cached": is_cached,
+                        "cached_revision": (
+                            cached_row["revision"] if is_cached and cached_row else None
+                        ),
+                        "source": (
+                            cached_row["source"] if is_cached and cached_row else None
+                        ),
+                        "last_seen": str(row["last_seen"]) if row["last_seen"] is not None else None,
+                    }
+                )
+            return out
+
+    def list_device_model_views(self) -> List[Dict[str, Any]]:
+        """Returns summary records for all devices with stored supported-model manifests."""
+        with self._lock:
+            cursor = self._conn.cursor()
+            cursor.execute(
+                """
+                SELECT device_key, protocol, MAX(last_seen) AS last_seen
+                FROM device_supported_models
+                GROUP BY device_key, protocol
+                ORDER BY last_seen DESC, device_key ASC
+                """
+            )
+            views: List[Dict[str, Any]] = []
+            for row in cursor.fetchall():
+                dev_key = str(row["device_key"])
+                models = self.get_device_supported_models(dev_key)
+                cached_count = sum(1 for m in models if m["cached"])
+                views.append(
+                    {
+                        "device_key": dev_key,
+                        "protocol": str(row["protocol"]),
+                        "declared_module_count": len(models),
+                        "cached_module_count": cached_count,
+                        "last_seen": str(row["last_seen"]) if row["last_seen"] is not None else None,
+                    }
+                )
+            return views
+
+    def list_profiles(self) -> List[Dict[str, Any]]:
+        """Returns metadata and module counts for all cached schema profiles."""
+        with self._lock:
+            self.sync_profile_module_links()
+            cursor = self._conn.cursor()
+            cursor.execute(
+                """
+                SELECT sp.profile_id, sp.content_id, sp.canonical_json, sp.created_at, sp.updated_at,
+                       COUNT(pm.module_id) AS module_count
+                FROM schema_profiles sp
+                LEFT JOIN profile_modules pm ON sp.profile_id = pm.profile_id
+                GROUP BY sp.profile_id
+                ORDER BY sp.updated_at DESC, sp.profile_id ASC
+                """
+            )
+            profile_rows = cursor.fetchall()
+            cursor.execute("SELECT device_key, profile_id FROM device_bindings ORDER BY device_key ASC")
+            bindings_by_pid: Dict[str, List[str]] = {}
+            for brow in cursor.fetchall():
+                bindings_by_pid.setdefault(str(brow["profile_id"]), []).append(
+                    str(brow["device_key"])
+                )
+
+            results: List[Dict[str, Any]] = []
+            for row in profile_rows:
+                pid = str(row["profile_id"])
+                declared_count = 0
+                try:
+                    manifest = json.loads(row["canonical_json"] or "{}")
+                    declared_count = len(manifest.get("modules") or [])
+                except ValueError:
+                    declared_count = 0
+                dev_keys = bindings_by_pid.get(pid, [])
+                content_id = row["content_id"]
+                if content_id:
+                    display_name = str(content_id)
+                elif dev_keys:
+                    display_name = f"Discovered ({', '.join(dev_keys[:2])})"
+                else:
+                    display_name = f"Profile {pid[:12]}"
+                results.append(
+                    {
+                        "profile_id": pid,
+                        "display_name": display_name,
+                        "source_kind": "db_profile",
+                        "content_id": content_id,
+                        "module_count": int(row["module_count"] or 0),
+                        "declared_module_count": declared_count,
+                        "device_keys": dev_keys,
+                        "created_at": str(row["created_at"]) if row["created_at"] is not None else None,
+                        "updated_at": str(row["updated_at"]) if row["updated_at"] is not None else None,
+                    }
+                )
+            return results
 
     def close(self) -> None:
         with self._lock:

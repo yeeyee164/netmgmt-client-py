@@ -7,41 +7,106 @@ Manages network device endpoint profiles and resolves target credentials and pro
 import json
 from pathlib import Path
 import threading
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
+import yaml
 
 from application.dto import AdhocEndpointDTO, ExecutionRequestDTO, SupportedProtocol
 from application.exceptions import DeviceNotFoundError, InvalidRequestError
 
 
-def load_endpoints_from_env_file(
-    file_path: Union[str, Path],
+def _parse_bool_flag(val: Any) -> Optional[bool]:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off"):
+            return False
+    return bool(val)
+
+
+def parse_endpoints_from_content(
+    content: str,
+    filename: str = "devices.json",
     *,
     default_gnmi_insecure: bool = True,
 ) -> Dict[str, AdhocEndpointDTO]:
     """
-    Parses a testbed/inventory JSON file (matching `tests/testing_env.json` format)
-    into a mapping of logical `device_id` strings to validated `AdhocEndpointDTO` instances.
-
-    Devices with a single protocol register under `<device>`; devices with multiple
-    protocols register under `<device>_<protocol>` (e.g. `srlinux_gnmi`, `srlinux_netconf`).
+    Parses device inventory content (JSON `testing_env.json` format or YAML global
+    `devices:` format) into a mapping of `device_id` -> `AdhocEndpointDTO`.
     """
-    path = Path(file_path).expanduser()
-    if not path.is_file():
-        raise InvalidRequestError(f"Device seed file not found: '{path}'")
+    if not isinstance(content, str) or not content.strip():
+        raise InvalidRequestError("Device config content cannot be empty.")
 
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise InvalidRequestError(f"Failed to parse device seed file '{path}': {exc}") from exc
+    lower_name = (filename or "devices.json").strip().lower()
+    prefer_yaml = lower_name.endswith(".yaml") or lower_name.endswith(".yml")
+
+    raw: Any = None
+    if not prefer_yaml:
+        try:
+            raw = json.loads(content)
+        except ValueError as json_exc:
+            try:
+                raw = yaml.safe_load(content)
+            except yaml.YAMLError as yaml_exc:
+                raise InvalidRequestError(
+                    f"Failed to parse device config '{filename}': {json_exc}"
+                ) from yaml_exc
+    else:
+        try:
+            raw = yaml.safe_load(content)
+        except yaml.YAMLError as yaml_exc:
+            raise InvalidRequestError(
+                f"Failed to parse YAML device config '{filename}': {yaml_exc}"
+            ) from yaml_exc
 
     if not isinstance(raw, dict):
-        raise InvalidRequestError(f"Device seed file '{path}' must contain a JSON object.")
+        raise InvalidRequestError(f"Device config '{filename}' must decode to an object.")
 
     endpoints: Dict[str, AdhocEndpointDTO] = {}
     supported = {p.value for p in SupportedProtocol}
 
+    # Format A: CLI global YAML `devices: { <device_id>: { target, protocol, ... } }`
+    devices_section = raw.get("devices")
+    if isinstance(devices_section, dict):
+        for dev_id, entry in devices_section.items():
+            if not isinstance(entry, dict):
+                continue
+            target = str(entry.get("target") or "").strip()
+            proto = str(entry.get("protocol") or "").strip().lower()
+            if not target or proto not in supported:
+                continue
+            username = entry.get("username") if entry.get("username") is not None else entry.get("user")
+            explicit_insecure = _parse_bool_flag(entry.get("insecure"))
+            has_tls_files = any(entry.get(k) for k in ("tls_ca", "tls_cert", "tls_key"))
+            insecure = (
+                explicit_insecure
+                if explicit_insecure is not None
+                else (default_gnmi_insecure and proto == SupportedProtocol.GNMI.value and not has_tls_files)
+            )
+            endpoints[str(dev_id)] = AdhocEndpointDTO(
+                target=target,
+                protocol=proto,
+                username=username,
+                password=entry.get("password"),
+                tls_ca=entry.get("tls_ca"),
+                tls_cert=entry.get("tls_cert"),
+                tls_key=entry.get("tls_key"),
+                skip_verify=bool(_parse_bool_flag(entry.get("skip_verify")) or False),
+                insecure=insecure,
+                tls_server_name=entry.get("tls_server_name"),
+                tls_version=entry.get("tls_version"),
+                ssh_key=entry.get("ssh_key"),
+                gnmi_use_tunnel=bool(_parse_bool_flag(entry.get("gnmi_use_tunnel")) or False),
+                gnmi_target_name=entry.get("gnmi_target_name"),
+            )
+
+    # Format B: `testing_env.json` structure `{ "<dev>": { credentials, security, protocols } }`
     for dev_name, profile in raw.items():
-        if not isinstance(profile, dict):
+        if dev_name == "devices" or not isinstance(profile, dict):
             continue
         creds = profile.get("credentials") or {}
         sec = profile.get("security") or {}
@@ -61,7 +126,7 @@ def load_endpoints_from_env_file(
         password = creds.get("password")
 
         for proto, target in valid_protos:
-            device_id = dev_name if len(valid_protos) == 1 else f"{dev_name}_{proto}"
+            device_id = str(dev_name) if len(valid_protos) == 1 else f"{dev_name}_{proto}"
             explicit_insecure = sec.get("insecure", profile.get("insecure"))
             has_tls_files = any(sec.get(k) for k in ("tls_ca", "tls_cert", "tls_key"))
             insecure = (
@@ -86,7 +151,36 @@ def load_endpoints_from_env_file(
                 gnmi_target_name=sec.get("gnmi_target_name"),
             )
 
+    if not endpoints:
+        raise InvalidRequestError(
+            f"No valid device entries found in '{filename}'."
+        )
+
     return endpoints
+
+
+def load_endpoints_from_env_file(
+    file_path: Union[str, Path],
+    *,
+    default_gnmi_insecure: bool = True,
+) -> Dict[str, AdhocEndpointDTO]:
+    """
+    Parses a testbed/inventory JSON or YAML file into `device_id -> AdhocEndpointDTO`.
+    """
+    path = Path(file_path).expanduser()
+    if not path.is_file():
+        raise InvalidRequestError(f"Device seed file not found: '{path}'")
+
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise InvalidRequestError(f"Failed to read device seed file '{path}': {exc}") from exc
+
+    return parse_endpoints_from_content(
+        content,
+        filename=path.name,
+        default_gnmi_insecure=default_gnmi_insecure,
+    )
 
 
 class DeviceRegistryService:
